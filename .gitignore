@@ -1,0 +1,42 @@
+# Binaries
+/quorumcraft
+/cmd/quorumcraft/quorumcraft
+
+# Build/test artifacts
+*.test
+*.out
+*.prof
+prof/
+testdata/output/
+data-*/
+/data
+
+# Node
+node_modules/
+dist/
+playwright-report/
+test-results/
+
+# Go
+vendor/
+.gocache/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Coverage
+coverage/
+*.coverprofile
+
+# Scratch
+tmp/
+temp/
+.commandcode/

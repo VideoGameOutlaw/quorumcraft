@@ -1,0 +1,17 @@
+{
+  "name": "quorumcraft-debugger",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browser tests, static checks and screenshots for the Quorumcraft visual debugger.",
+  "scripts": {
+    "dev": "node scripts/serve.mjs 5300 docs",
+    "preview": "node scripts/serve.mjs 5300 docs",
+    "test": "node --test web/assets.test.mjs",
+    "test:browser": "playwright test",
+    "build": "node scripts/build-site.mjs",
+    "shots": "node scripts/shots.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.0"
+  }
+}
