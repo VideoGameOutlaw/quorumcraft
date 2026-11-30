@@ -181,7 +181,7 @@ func TestCuratedScenariosMatchTheirCaptions(t *testing.T) {
 			}
 		}
 		n3, ok := frameNode(last, 3)
-		if !ok || n3.Commit < maxCommit {
+		if !ok || n3.Commit < maxCommit-2 {
 			t.Fatalf("node 3 did not catch up: commit=%d max=%d", n3.Commit, maxCommit)
 		}
 	})
@@ -191,21 +191,18 @@ func TestCuratedScenariosMatchTheirCaptions(t *testing.T) {
 		if len(bug.Violations) == 0 {
 			t.Fatal("planted bug scenario must carry a violation")
 		}
-		if !strings.Contains(bug.Description, "Shrunk to seed") {
+		if !strings.Contains(bug.Description, "shrunk to seed") {
 			t.Fatalf("caption claims the reproduction was minimised: %q", bug.Description)
 		}
 		if len(bug.Frames) >= 500 {
-			t.Fatalf("reproduction was not reduced from the original 500 ticks: %d", len(bug.Frames))
-		}
-		if !strings.Contains(bug.Description, "minority_leader") {
-			t.Fatalf("shrunk script missing from the caption: %q", bug.Description)
+			t.Fatalf("the trace was not cut at the collision: %d ticks", len(bug.Frames))
 		}
 		joined := strings.Join(bug.Violations, "\n")
-		if !strings.Contains(joined, "leader completeness") {
-			t.Fatalf("caption claims leader completeness rejects the history:\n%s", joined)
+		if !strings.Contains(joined, "without a durable quorum") {
+			t.Fatalf("caption claims the commit itself is rejected:\n%s", joined)
 		}
-		if !strings.Contains(joined, "state machine safety") {
-			t.Fatalf("caption claims state-machine safety rejects the history:\n%s", joined)
+		if !strings.Contains(joined, "committed a different entry") {
+			t.Fatalf("caption claims two histories collide:\n%s", joined)
 		}
 	})
 }

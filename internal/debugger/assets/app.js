@@ -153,7 +153,7 @@
     var cssW = Math.max(280, stage ? stage.clientWidth : canvas.clientWidth || 800);
     state.lastW = cssW;
     var nodes = t.nodes || [];
-    var top = 48, bottom = 24, left = 88, right = 26;
+    var top = 48, bottom = 24, left = cssW >= 700 ? 120 : 92, right = 26;
     var minH = cssW >= 700 ? 500 : 330;
     var laneH = clamp(Math.round(cssW / Math.max(5, nodes.length * 2.4)), 82, 138);
     var cssH = top + bottom + nodes.length * laneH;
@@ -219,6 +219,7 @@
         ctx.fillText('learner', 12, y + 9);
       } else if (nv) {
         var role = nv.role === 'leader' ? 'leader' : (nv.role === 'candidate' ? 'candidate' : (nv.role === 'pre-candidate' ? 'pre-cand' : 'follower'));
+        if (cssW < 700) role = { leader: 'leader', candidate: 'cand', 'pre-cand': 'pre', follower: 'follow' }[role];
         ctx.fillText(role + ' · t' + nv.term, 12, y + 9);
       }
       if (nv && nv.role === 'leader') {
@@ -407,17 +408,23 @@
     });
   }
 
+  // The message filter, shared by the diagram and the event list.
+  function shown(kind) {
+    if (state.filter === 'key') return kind !== 'Heartbeat' && kind !== 'HeartbeatResp';
+    return state.filter === 'all' || kind === state.filter;
+  }
+
   function updateEventList(t) {
     var box = $('event-list');
     if (!box) return;
-    var key = state.idx + '|' + state.tick;
+    var key = state.idx + '|' + state.tick + '|' + state.filter;
     if (state.lastListKey === key && box.childElementCount) {
       syncEventSelection();
       return;
     }
     state.lastListKey = key;
     var evs = [];
-    (t.messages || []).forEach(function (m) { if (m.t <= state.tick) evs.push({ t: m.t, type: 'msg', event: m }); });
+    (t.messages || []).forEach(function (m) { if (m.t <= state.tick && shown(m.kind)) evs.push({ t: m.t, type: 'msg', event: m }); });
     (t.faults || []).forEach(function (f) {
       if (f.t <= state.tick && ['partition', 'heal', 'crash', 'restart', 'disk_stall', 'disk_heal', 'skew'].indexOf(f.kind) >= 0) {
         evs.push({ t: f.t, type: 'fault', event: f });
@@ -494,7 +501,8 @@
     var open = null;
     var evs = (t.faults || []).slice().sort(function (a, b) { return a.t - b.t; });
     evs.forEach(function (f) {
-      if (f.kind === 'partition' && !open) open = { start: f.t, end: null, nodes: f.nodes || [] };
+      if (f.kind === 'partition' && open) { open.end = f.t; out.push(open); open = null; }
+      if (f.kind === 'partition') open = { start: f.t, end: null, nodes: f.nodes || [] };
       else if (f.kind === 'heal' && open) { open.end = f.t; out.push(open); open = null; }
     });
     if (open) { open.end = maxTick(t); out.push(open); }
@@ -571,9 +579,7 @@
     msgs.forEach(function (ev) {
       if (ev.t > state.tick || ev.t > L.viewEnd) return;
       if (ev.t < L.viewStart) return;
-      if (state.filter === 'key') {
-        if (ev.kind === 'Heartbeat' || ev.kind === 'HeartbeatResp') return;
-      } else if (state.filter !== 'all' && ev.kind !== state.filter) return;
+      if (!shown(ev.kind)) return;
       var y1 = L.Y(ev.from);
       var y2 = L.Y(ev.to);
       if (y1 === undefined || y2 === undefined) return;
@@ -714,6 +720,14 @@
     return s.slice(0, 12) + '…';
   }
 
+  function violationHTML(t) {
+    var list = t.violations, shown = list.slice(0, 6);
+    var more = list.length - shown.length;
+    return '<strong>caught by the checker</strong><ul>' +
+      shown.map(function (v) { return '<li>' + escapeHTML(v.length > 220 ? v.slice(0, 220) + '…' : v) + '</li>'; }).join('') +
+      '</ul>' + (more > 0 ? '<span class="more">and ' + more + ' more that follow from these</span>' : '');
+  }
+
   function updateDetails() {
     if (!detailsBody) return;
     var sel = state.selected;
@@ -725,22 +739,18 @@
       html += row('event', 'message');
       html += row('time', e.t + (e.deliver ? ' → ' + e.deliver : ''));
       html += row('from → to', 'n' + e.from + ' → n' + e.to);
-      html += row('type', '<span class="swatch" style="background:' + (MSG_COLORS[e.kind] || '#ccc') + '"></span>' + e.kind);
+      html += row('type', '<span class="swatch" style="background:' + (MSG_COLORS[e.kind] || '#ccc') + '"></span>' + escapeHTML(e.kind));
       html += row('term', String(e.term));
       if (e.entries) html += row('entries', String(e.entries));
-      if (e.dropped) html += row('delivery', 'dropped' + (e.note ? ' · ' + e.note : ''));
+      if (e.dropped) html += row('delivery', 'dropped' + (e.note ? ' · ' + escapeHTML(e.note) : ''));
       else if (e.note) html += row('note', escapeHTML(e.note));
     } else {
       var f = sel.event;
-      html += row('event', f.kind);
+      html += row('event', escapeHTML(f.kind));
       html += row('time', String(f.t));
       if (f.node) html += row('node', 'n' + f.node);
       if (f.nodes && f.nodes.length) html += row('nodes', f.nodes.map(function (n) { return 'n' + n; }).join(', '));
       if (f.note) html += row('note', escapeHTML(f.note));
-    }
-    var t = trace();
-    if (t && t.violations && t.violations.length) {
-      html += '<div class="violation"><strong>invariant</strong>' + t.violations.map(escapeHTML).join('<br>') + '</div>';
     }
     detailsBody.innerHTML = html;
     if (details && window.innerWidth <= 900) {
@@ -795,7 +805,9 @@
     var q = {};
     h.split('&').forEach(function (pair) {
       var kv = pair.split('=');
-      if (kv.length === 2) q[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1]);
+      try {
+        if (kv.length === 2) q[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1]);
+      } catch (e) { /* malformed escape: ignore the pair */ }
     });
     if (q.s != null) {
       var s = parseInt(q.s, 10);
@@ -836,7 +848,7 @@
     if (violationBox) {
       if (t.violations && t.violations.length) {
         violationBox.hidden = false;
-        violationBox.innerHTML = '<strong>caught by the checker</strong>' + t.violations.map(escapeHTML).join('<br>');
+        violationBox.innerHTML = violationHTML(t);
       } else {
         violationBox.hidden = true;
         violationBox.innerHTML = '';
@@ -980,6 +992,7 @@
       var tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       var k = e.key;
+      if (k === ' ' && tag === 'BUTTON') return; // let the button have it
       if (k === ' ' || k === 'k') { e.preventDefault(); if (state.playing) pause(); else play(); }
       else if (k === 'ArrowRight') { e.preventDefault(); step(e.shiftKey ? 10 : 1); }
       else if (k === 'ArrowLeft') { e.preventDefault(); step(e.shiftKey ? -10 : -1); }
@@ -1028,7 +1041,7 @@
     if (violationBox) {
       if (t.violations && t.violations.length) {
         violationBox.hidden = false;
-        violationBox.innerHTML = '<strong>caught by the checker</strong>' + t.violations.map(escapeHTML).join('<br>');
+        violationBox.innerHTML = violationHTML(t);
       } else {
         violationBox.hidden = true;
       }

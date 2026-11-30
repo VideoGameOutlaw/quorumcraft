@@ -38,6 +38,7 @@ type Op struct {
 	Response int64
 	Result   string // value observed by Get
 	Found    bool   // whether Get found the key
+	Observed bool   // a failed CAS also reported the current value in Result and Found
 	OK       bool   // CAS success / operation success
 }
 
@@ -112,13 +113,6 @@ func checkKey(ops []Op) bool {
 	if n == 0 {
 		return true
 	}
-	if n == 1 {
-		if ops[0].Response < 0 {
-			return true // a pending operation may be dropped
-		}
-		_, ok := apply(ops[0], value{})
-		return ok
-	}
 	words := (n + 63) / 64
 	// mustPrecede[i] is the set of ops that must be linearized before i.
 	must := make([]bitset, n)
@@ -134,10 +128,9 @@ func checkKey(ops []Op) bool {
 			if ops[i].Response >= 0 && ops[i].Response < ops[j].Invoke {
 				must[j].set(i)
 			}
-			// Per-client program order, even for pending operations.
-			if ops[i].Client == ops[j].Client && ops[i].Invoke < ops[j].Invoke {
-				must[j].set(i)
-			}
+			// Per-client order adds nothing: a client's completed operations do
+			// not overlap, and one whose reply was lost may take effect at any
+			// later time, or never.
 		}
 	}
 
@@ -216,6 +209,16 @@ func search(ops []Op, must []bitset, remaining []uint64, cur value, memo map[str
 }
 
 func apply(op Op, cur value) (value, bool) {
+	if op.Response < 0 {
+		// The reply was never seen, so it constrains nothing.
+		switch {
+		case op.Kind == Put, op.Kind == CAS && cur.present && cur.val == op.Old:
+			return value{present: true, val: op.Value}, true
+		case op.Kind == Delete:
+			return value{}, true
+		}
+		return cur, true
+	}
 	switch op.Kind {
 	case Get:
 		if op.Found != cur.present {
@@ -234,6 +237,9 @@ func apply(op Op, cur value) (value, bool) {
 		}
 		if op.OK {
 			return value{present: true, val: op.Value}, true
+		}
+		if op.Observed && (op.Found != cur.present || (op.Found && op.Result != cur.val)) {
+			return cur, false
 		}
 		return cur, true
 	case Delete:
@@ -315,10 +321,6 @@ func bruteKey(ops []Op) bool {
 					continue
 				}
 				if ops[j].Response >= 0 && ops[j].Response < ops[i].Invoke {
-					blocked = true
-					break
-				}
-				if ops[j].Client == ops[i].Client && ops[j].Invoke < ops[i].Invoke {
 					blocked = true
 					break
 				}

@@ -1,10 +1,9 @@
 package sim
 
 import (
+	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/VideoGameOutlaw/quorumcraft/internal/raft"
 )
 
 func TestParseNemesisScript(t *testing.T) {
@@ -22,12 +21,26 @@ add_learner(4)@190
 remove_learner(4)@200
 minority_leader@210
 isolate_leader@220
+reconfig(1,2,4;3)@230
+reconfig(1,2,3)@240
+transfer(2)@250
+crash_mid(1)@260
+crash_leader@270
+crash_in_joint@280
+crash_in_snapshot@290
+split_in_joint@300
+slow_leader@310
+bounce(2)@320
+bridge(2)@330
+leader_with_learners@340
+disk_error(2)@350
+disk_error_truncate@360
 `
 	actions, err := ParseNemesis(script)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(actions) != 12 {
+	if len(actions) != 26 {
 		t.Fatalf("got %d actions: %v", len(actions), actions)
 	}
 	if actions[0].Action != "crash" || actions[0].Node != 1 || actions[0].Time != 50 {
@@ -53,8 +66,8 @@ isolate_leader@220
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(again) != len(actions) {
-		t.Fatalf("round trip lost actions: %d != %d", len(again), len(actions))
+	if !reflect.DeepEqual(again, actions) {
+		t.Fatalf("round trip changed the script:\n%v\n%v", again, actions)
 	}
 }
 
@@ -78,5 +91,4 @@ func TestOneWayPartitionDirection(t *testing.T) {
 	if !s.canReach(2, 3) {
 		t.Fatal("nodes in the same group must reach each other")
 	}
-	_ = raft.NodeID(1)
 }

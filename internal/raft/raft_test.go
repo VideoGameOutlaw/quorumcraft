@@ -263,7 +263,7 @@ func TestReadLeaseHonoursSkew(t *testing.T) {
 	if _, ok := r.ReadLease(9); ok {
 		t.Fatal("lease must be refused when skew consumes the lease")
 	}
-	r.opts.BugLeaseNoClock = true
+	r.opts.Bug = BugLeaseNoClock
 	if _, ok := r.ReadLease(9); !ok {
 		t.Fatal("planted bug should ignore skew")
 	}
@@ -309,7 +309,7 @@ func TestFigure8FromThesis(t *testing.T) {
 
 	// The planted bug demonstrates the unsafe outcome: counting alone commits
 	// the term-2 entry, which the term-5 leader below can replace.
-	r.opts.BugCommitPrevTerm = true
+	r.opts.Bug = BugCommitPrevTerm
 	r.maybeCommit()
 	if r.commit != 2 {
 		t.Fatalf("planted bug should have committed index 2, commit=%d", r.commit)

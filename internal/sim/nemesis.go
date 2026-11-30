@@ -2,7 +2,6 @@ package sim
 
 import (
 	"fmt"
-	"math/rand"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,13 +20,20 @@ type NemesisAction struct {
 
 func (a NemesisAction) String() string {
 	switch a.Action {
-	case "crash", "restart", "disk_stall", "disk_heal", "add_learner", "remove_learner", "add_voter", "remove_voter":
+	case "crash", "restart", "crash_mid", "bounce", "disk_error", "transfer", "disk_stall", "disk_heal", "add_learner", "remove_learner", "add_voter", "remove_voter":
 		if a.Node == 0 {
 			return fmt.Sprintf("%s@%d", a.Action, a.Time)
 		}
 		return fmt.Sprintf("%s(%d)@%d", a.Action, a.Node, a.Time)
+	case "reconfig":
+		if len(a.GroupB) == 0 {
+			return fmt.Sprintf("reconfig(%s)@%d", joinIDs(a.GroupA), a.Time)
+		}
+		return fmt.Sprintf("reconfig(%s;%s)@%d", joinIDs(a.GroupA), joinIDs(a.GroupB), a.Time)
 	case "partition", "oneway":
 		return fmt.Sprintf("%s(%s;%s)@%d", a.Action, joinIDs(a.GroupA), joinIDs(a.GroupB), a.Time)
+	case "bridge":
+		return fmt.Sprintf("bridge(%d)@%d", a.Amount, a.Time)
 	case "skew":
 		return fmt.Sprintf("skew(%d,%d)@%d", a.Node, a.Amount, a.Time)
 	default:
@@ -78,7 +84,9 @@ func parseAction(line string) (NemesisAction, error) {
 
 	if !strings.Contains(cmd, "(") {
 		switch cmd {
-		case "heal", "drop", "duplicate", "reorder", "isolate_leader", "minority_leader", "stuff_leader":
+		case "heal", "isolate_leader", "minority_leader", "stuff_leader", "crash_leader",
+			"crash_in_joint", "crash_in_snapshot", "split_in_joint",
+			"slow_leader", "disk_error_truncate", "leader_with_learners":
 			a.Action = cmd
 			return a, nil
 		}
@@ -92,16 +100,16 @@ func parseAction(line string) (NemesisAction, error) {
 	args = args[:len(args)-1]
 
 	switch name {
-	case "crash", "restart", "disk_stall", "disk_heal", "add_learner", "remove_learner", "add_voter", "remove_voter":
+	case "crash", "restart", "crash_mid", "bounce", "disk_error", "transfer", "disk_stall", "disk_heal", "add_learner", "remove_learner", "add_voter", "remove_voter":
 		n, err := strconv.Atoi(strings.TrimSpace(args))
 		if err != nil || n <= 0 {
 			return a, fmt.Errorf("%s needs a node id", name)
 		}
 		a.Action = name
 		a.Node = n
-	case "partition", "oneway":
+	case "partition", "oneway", "reconfig":
 		groups := strings.Split(args, ";")
-		if len(groups) != 2 {
+		if len(groups) != 2 && !(name == "reconfig" && len(groups) == 1) {
 			return a, fmt.Errorf("%s needs groupA;groupB", name)
 		}
 		for i, g := range groups {
@@ -116,14 +124,21 @@ func parseAction(line string) (NemesisAction, error) {
 			}
 		}
 		a.Action = name
+	case "bridge":
+		n, err := strconv.ParseInt(strings.TrimSpace(args), 10, 64)
+		if err != nil || n < 0 || n > 20 {
+			return a, fmt.Errorf("bridge needs a number of restarts")
+		}
+		a.Action = name
+		a.Amount = n
 	case "skew":
 		parts := strings.Split(args, ",")
 		if len(parts) != 2 {
-			return a, fmt.Errorf("skew needs node,ticks")
+			return a, fmt.Errorf("skew needs node,percent")
 		}
 		n, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
 		amt, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-		if err1 != nil || err2 != nil || n <= 0 {
+		if err1 != nil || err2 != nil || n <= 0 || amt < -90 || amt > 900 {
 			return a, fmt.Errorf("bad skew arguments")
 		}
 		a.Action = name
@@ -152,66 +167,6 @@ func parseIDList(s string) ([]int, error) {
 		return nil, fmt.Errorf("empty node list")
 	}
 	return ids, nil
-}
-
-// Chaos generates a deterministic fault schedule for a seed.
-func Chaos(nodes int, ticks int64, seed int64) []NemesisAction {
-	rng := rand.New(rand.NewSource(seed ^ 0x5bf03635))
-	var out []NemesisAction
-	add := func(a NemesisAction) { out = append(out, a) }
-
-	early := ticks / 6
-	if early < 20 {
-		early = 20
-	}
-	// A crash and restart to exercise recovery.
-	crashNode := 1 + rng.Intn(nodes)
-	crashAt := early + rng.Int63n(early)
-	add(NemesisAction{Time: crashAt, Action: "crash", Node: crashNode})
-	add(NemesisAction{Time: crashAt + int64(10+rng.Intn(30)), Action: "restart", Node: crashNode})
-
-	// A symmetric partition isolating one node.
-	iso := 1 + rng.Intn(nodes)
-	var others []int
-	for i := 1; i <= nodes; i++ {
-		if i != iso {
-			others = append(others, i)
-		}
-	}
-	pAt := ticks/3 + rng.Int63n(ticks/6+1)
-	add(NemesisAction{Time: pAt, Action: "partition", GroupA: []int{iso}, GroupB: others})
-	add(NemesisAction{Time: pAt + int64(30+rng.Intn(60)), Action: "heal"})
-
-	// Optionally a one-way partition: group A cannot reach group B.
-	if nodes >= 3 && rng.Intn(2) == 0 {
-		a := 1 + rng.Intn(nodes)
-		var b []int
-		for i := 1; i <= nodes; i++ {
-			if i != a {
-				b = append(b, i)
-			}
-		}
-		at := ticks/2 + rng.Int63n(ticks/5+1)
-		add(NemesisAction{Time: at, Action: "partition", GroupA: []int{a}, GroupB: b})
-		add(NemesisAction{Time: at + int64(20+rng.Intn(40)), Action: "heal"})
-	}
-
-	// Disk stall on a random node.
-	if rng.Intn(2) == 0 {
-		n := 1 + rng.Intn(nodes)
-		at := ticks/4 + rng.Int63n(ticks/4+1)
-		add(NemesisAction{Time: at, Action: "disk_stall", Node: n})
-		add(NemesisAction{Time: at + int64(5+rng.Intn(15)), Action: "disk_heal", Node: n})
-	}
-
-	// Clock skew used by lease-read scenarios.
-	if rng.Intn(3) == 0 {
-		n := 1 + rng.Intn(nodes)
-		add(NemesisAction{Time: ticks / 5, Action: "skew", Node: n, Amount: int64(5 + rng.Intn(20))})
-	}
-
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Time < out[j].Time })
-	return out
 }
 
 // CleanElection is a fault-free schedule used by the first curated scenario.

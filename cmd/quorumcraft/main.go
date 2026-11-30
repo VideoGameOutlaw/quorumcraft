@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -66,7 +65,7 @@ serve flags:
   --peers id=addr,...    every node in the cluster, including this one
   --data DIR             data directory (default ./data-<id>)
   --metrics host:port    Prometheus-style text metrics endpoint
-  --learner              start as a non-voting learner
+  --learners id,...      nodes that do not vote (same list on every node)
 
 ctl flags:
   --server host:port     any node (followers forward) (default 127.0.0.1:7001)
@@ -83,6 +82,7 @@ sim flags:
   --trace FILE           write the trace as JSON
   --html FILE            write a single-trace HTML debugger
   --docs DIR             generate the curated page (docs/index.html)
+  --coverage             print how often rare states were reached
   --shrink               shrink the first failing seed
   --no-linearize         skip the linearizability check
 
@@ -100,7 +100,7 @@ func serve(args []string) {
 	peers := fs.String("peers", "1=127.0.0.1:7001", "comma-separated id=host:port")
 	data := fs.String("data", "", "data directory")
 	metrics := fs.String("metrics", "", "metrics listen address")
-	learner := fs.Bool("learner", false, "start as a learner")
+	learnerIDs := fs.String("learners", "", "comma-separated ids that do not vote; must be the same on every node")
 	election := fs.Int("election-ticks", 20, "election timeout in ticks (15ms each)")
 	heartbeat := fs.Int("heartbeat-ticks", 5, "heartbeat interval in ticks")
 	snap := fs.Int64("snap-entries", 512, "snapshot after this many applied entries")
@@ -122,12 +122,22 @@ func serve(args []string) {
 	}
 	voters := make([]raft.NodeID, 0, len(pm))
 	var learners []raft.NodeID
-	for pid2 := range pm {
-		if *learner && pid2 == pid {
-			learners = append(learners, pid2)
-			continue
+	isLearner := map[string]bool{}
+	for _, f := range strings.Split(*learnerIDs, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			isLearner[f] = true
 		}
-		voters = append(voters, pid2)
+	}
+	for pid2 := range pm {
+		if isLearner[fmt.Sprint(uint64(pid2))] {
+			learners = append(learners, pid2)
+		} else {
+			voters = append(voters, pid2)
+		}
+	}
+	if len(learners) != len(isLearner) || len(voters) == 0 {
+		fmt.Fprintln(os.Stderr, "--learners must name nodes from --peers and leave at least one voter")
+		os.Exit(2)
 	}
 	sort.Slice(voters, func(i, j int) bool { return voters[i] < voters[j] })
 	if *data == "" {
@@ -229,7 +239,9 @@ func ctl(args []string) {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		if res.Err != server.ErrNotLeader.Error() || time.Now().After(deadline) {
+		// Both errors are safe to retry: the session makes the command run once.
+		retry := res.Err == server.ErrNotLeader.Error() || res.Err == server.ErrOutcomeUnknown.Error()
+		if !retry || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -265,9 +277,10 @@ func ctl(args []string) {
 func runSim(args []string) {
 	fs := flag.NewFlagSet("sim", flag.ExitOnError)
 	seeds := fs.String("seeds", "1..100", "seed or inclusive range")
-	nodes := fs.Int("nodes", 3, "number of voters")
-	clients := fs.Int("clients", 3, "concurrent clients")
-	ticks := fs.Int64("ticks", 400, "ticks per run")
+	nodes := fs.Int("nodes", 0, "number of voters (default 3; chaos draws it from the seed)")
+	clients := fs.Int("clients", 0, "concurrent clients (default 3; chaos draws it from the seed)")
+	ticks := fs.Int64("ticks", 400, "ticks per run, before the calm phase of a chaos run")
+	coverage := fs.Bool("coverage", false, "print how often rare states were reached")
 	workers := fs.Int("workers", runtime.NumCPU(), "parallel workers")
 	nemesis := fs.String("nemesis", "", "chaos, a script file, or inline script")
 	planted := fs.String("planted", "", "plant a bug (see README)")
@@ -281,6 +294,8 @@ func runSim(args []string) {
 	maxDelay := fs.Int("max-delay", 4, "maximum message delay in ticks")
 	lease := fs.Bool("lease-reads", false, "use lease reads")
 	fs.Parse(args)
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 
 	if *docsDir != "" {
 		if err := os.MkdirAll(*docsDir, 0o755); err != nil {
@@ -307,7 +322,7 @@ func runSim(args []string) {
 		os.Exit(2)
 	}
 	if *planted != "" && *planted != "none" {
-		if !contains(sim.ApplyBugNames, *planted) {
+		if !contains(sim.BugNames, *planted) {
 			fmt.Fprintf(os.Stderr, "unknown planted bug %q\n", *planted)
 			os.Exit(2)
 		}
@@ -315,7 +330,41 @@ func runSim(args []string) {
 	base := sim.Config{
 		Nodes: *nodes, Clients: *clients, Ticks: *ticks,
 		DropRate: *drop, DupRate: *dup, MaxDelay: *maxDelay,
-		Bug: *planted, LeaseRead: *lease,
+		Bug: *planted, LeaseRead: *lease, LeaseSkew: 3,
+	}
+	if base.Bug == "none" {
+		base.Bug = ""
+	}
+	// A chaos run draws everything from its seed; explicit flags override.
+	configFor := func(seed int64) sim.Config {
+		if *nemesis != "chaos" {
+			cfg := base
+			cfg.Seed = seed
+			return cfg
+		}
+		cfg := sim.ChaosConfig(seed)
+		cfg.Bug = base.Bug
+		cfg.Ticks = *ticks
+		if *nodes > 0 {
+			cfg.Nodes = *nodes
+		}
+		if *clients > 0 {
+			cfg.Clients = *clients
+		}
+		if given["drop"] {
+			cfg.DropRate = *drop
+		}
+		if given["dup"] {
+			cfg.DupRate = *dup
+		}
+		if given["max-delay"] {
+			cfg.MaxDelay = *maxDelay
+		}
+		if given["lease-reads"] {
+			cfg.LeaseRead = *lease
+		}
+		cfg.Nemesis = sim.Chaos(cfg.Nodes, cfg.Spare, cfg.Ticks, seed)
+		return cfg
 	}
 	if *nemesis != "" {
 		if *nemesis == "chaos" {
@@ -342,19 +391,14 @@ func runSim(args []string) {
 			fmt.Fprintln(os.Stderr, "--trace needs exactly one seed")
 			os.Exit(2)
 		}
-		cfg := base
-		cfg.Seed = seedList[0]
+		cfg := configFor(seedList[0])
 		cfg.Trace = true
 		cfg.Name = fmt.Sprintf("seed %d", cfg.Seed)
-		if *nemesis == "chaos" {
-			cfg.Nemesis = sim.Chaos(cfg.Nodes, cfg.Ticks, cfg.Seed)
-		}
-		cfg.DropRate, cfg.DupRate, cfg.MaxDelay = *drop, *dup, *maxDelay
 		s := sim.New(cfg)
 		s.Run()
 		errs := s.Check()
 		tr := *s.Trace()
-		for _, e := range errs {
+		for _, e := range errs[len(s.Errors()):] { // the trace has the others
 			tr.Violations = append(tr.Violations, e.Error())
 		}
 		tr.DefaultTick = cfg.Ticks * 3 / 5
@@ -384,6 +428,9 @@ func runSim(args []string) {
 		return
 	}
 
+	if *workers < 1 {
+		*workers = 1
+	}
 	start := time.Now()
 	type result struct {
 		seed int64
@@ -391,21 +438,24 @@ func runSim(args []string) {
 		sc   *sim.Scenario
 	}
 	jobs := make(chan int64)
-	results := make(chan result, len(seedList))
+	results := make(chan result, 64)
 	var wg sync.WaitGroup
+	var covMu sync.Mutex
+	cov := sim.Coverage{}
 	for w := 0; w < *workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for seed := range jobs {
-				cfg := base
-				cfg.Seed = seed
-				if *nemesis == "chaos" {
-					cfg.Nemesis = sim.Chaos(cfg.Nodes, cfg.Ticks, seed)
-				}
+				cfg := configFor(seed)
 				s := sim.New(cfg)
 				s.Run()
 				errs := s.Check()
+				if *coverage {
+					covMu.Lock()
+					cov.Add(s.Coverage())
+					covMu.Unlock()
+				}
 				if *noLin {
 					errs = invariantsOnly(errs)
 				}
@@ -428,9 +478,14 @@ func runSim(args []string) {
 		close(results)
 	}()
 
+	passed := 0
 	var all []result
 	for r := range results {
-		all = append(all, r)
+		if len(r.errs) > 0 {
+			all = append(all, r)
+		} else {
+			passed++
+		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].seed < all[j].seed })
 	failures := 0
@@ -449,8 +504,10 @@ func runSim(args []string) {
 		}
 	}
 	elapsed := time.Since(start).Round(time.Millisecond)
-	pass := len(all) - failures
-	fmt.Printf("\n%d seeds: %d passed, %d failed in %s\n", len(all), pass, failures, elapsed)
+	fmt.Printf("\n%d seeds: %d passed, %d failed in %s\n", passed+failures, passed, failures, elapsed)
+	if *coverage {
+		fmt.Print(cov.Table())
+	}
 	if failures > 0 {
 		os.Exit(1)
 	}
@@ -518,5 +575,3 @@ func parseSeeds(s string) ([]int64, error) {
 	}
 	return []int64{v}, nil
 }
-
-var _ = json.Marshal

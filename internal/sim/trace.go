@@ -3,6 +3,9 @@ package sim
 import (
 	"encoding/json"
 	"os"
+
+	"github.com/VideoGameOutlaw/quorumcraft/internal/kv"
+	"github.com/VideoGameOutlaw/quorumcraft/internal/raft"
 )
 
 // Trace is the serialisable record of one simulation, consumed by the visual
@@ -107,4 +110,63 @@ func LoadTrace(path string) (*Trace, error) {
 		return nil, err
 	}
 	return &t, nil
+}
+
+func (s *Simulator) recordFrame() {
+	if !s.cfg.Trace {
+		return
+	}
+	fr := Frame{T: s.clock}
+	for _, id := range s.ids {
+		n := s.nodes[id]
+		nv := NodeView{
+			ID: int(n.id), Role: n.r.State().String(), Term: int64(n.r.Term()),
+			Commit: int64(n.r.CommitIndex()), Applied: int64(n.r.AppliedIndex()),
+			VotedFor: int(n.r.HardState().VotedFor), Leader: int(n.r.Leader()),
+			Alive: n.alive, Base: int64(n.r.Log().BaseIndex()),
+		}
+		lg := n.r.Log()
+		base := lg.BaseIndex()
+		for idx := base + 1; idx <= lg.LastIndex(); idx++ {
+			e, ok := lg.At(idx)
+			if !ok {
+				continue
+			}
+			nv.Log = append(nv.Log, EntryView{Term: int64(e.Term), Type: entryTypeName(e.Type), Data: summarize(e)})
+		}
+		fr.Nodes = append(fr.Nodes, nv)
+	}
+	s.trace.Frames = append(s.trace.Frames, fr)
+}
+
+func entryTypeName(t raft.EntryType) string {
+	switch t {
+	case raft.EntryNoop:
+		return "noop"
+	case raft.EntryConfChange:
+		return "conf"
+	default:
+		return "cmd"
+	}
+}
+
+func summarize(e raft.Entry) string {
+	if e.Type != raft.EntryNormal {
+		return entryTypeName(e.Type)
+	}
+	cmd, err := kv.DecodeCommand(e.Data)
+	if err != nil {
+		return "?"
+	}
+	switch cmd.Kind {
+	case kv.KindGet:
+		return "get " + cmd.Key
+	case kv.KindPut:
+		return "put " + cmd.Key + "=" + cmd.Value
+	case kv.KindCAS:
+		return "cas " + cmd.Key
+	case kv.KindDelete:
+		return "del " + cmd.Key
+	}
+	return "?"
 }

@@ -2,7 +2,7 @@ package sim
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/VideoGameOutlaw/quorumcraft/internal/kv"
 	"github.com/VideoGameOutlaw/quorumcraft/internal/raft"
@@ -18,61 +18,40 @@ type sessionKey struct {
 	seq    uint64
 }
 
+// committedEntry is what the simulator knows about one committed log position.
+type committedEntry struct {
+	entry raft.Entry
+	term  raft.Term // term of the server on which the commit was first seen
+	state string    // state machine image after applying it, "" until applied
+}
+
+// invariants watches every server from outside. It never asks the code under
+// test whether something is safe: quorums, for example, are counted here.
 type invariants struct {
-	leaders      map[raft.Term]raft.NodeID
-	maxTerm      map[raft.NodeID]raft.Term
-	maxApplied   map[raft.NodeID]raft.Index
-	prevCommit   map[raft.NodeID]raft.Index
-	firstApplied map[raft.Index]raft.Entry
-	committed    map[raft.Index]raft.Entry
-	grants       map[grantKey]map[raft.NodeID]bool
-	executed     map[raft.NodeID]map[sessionKey]bool
-	lastLeader   raft.NodeID
-	leaderSince  int64
-	reported     map[string]bool
+	leaders     map[raft.Term]raft.NodeID
+	maxTerm     map[raft.NodeID]raft.Term
+	seenApplied map[raft.NodeID]raft.Index
+	seenCommit  map[raft.NodeID]raft.Index
+	logVersion  map[raft.NodeID]uint64
+	leaderTerm  map[raft.NodeID]raft.Term // term it led at the previous step, 0 if none
+	committed   []committedEntry          // committed[i] is index i+1
+	grants      map[grantKey]map[raft.NodeID]bool
+	executed    map[raft.NodeID]map[sessionKey]bool
+	reported    map[string]bool
 }
 
 func newInvariants() invariants {
 	return invariants{
-		leaders:      map[raft.Term]raft.NodeID{},
-		maxTerm:      map[raft.NodeID]raft.Term{},
-		maxApplied:   map[raft.NodeID]raft.Index{},
-		prevCommit:   map[raft.NodeID]raft.Index{},
-		firstApplied: map[raft.Index]raft.Entry{},
-		committed:    map[raft.Index]raft.Entry{},
-		grants:       map[grantKey]map[raft.NodeID]bool{},
-		executed:     map[raft.NodeID]map[sessionKey]bool{},
-		reported:     map[string]bool{},
+		leaders:     map[raft.Term]raft.NodeID{},
+		maxTerm:     map[raft.NodeID]raft.Term{},
+		seenApplied: map[raft.NodeID]raft.Index{},
+		seenCommit:  map[raft.NodeID]raft.Index{},
+		logVersion:  map[raft.NodeID]uint64{},
+		leaderTerm:  map[raft.NodeID]raft.Term{},
+		grants:      map[grantKey]map[raft.NodeID]bool{},
+		executed:    map[raft.NodeID]map[sessionKey]bool{},
+		reported:    map[string]bool{},
 	}
-}
-
-func (v *invariants) recordGrant(term raft.Term, to, from raft.NodeID) {
-	k := grantKey{term: term, to: to}
-	m := v.grants[k]
-	if m == nil {
-		m = map[raft.NodeID]bool{}
-		v.grants[k] = m
-	}
-	m[from] = true
-}
-
-// recordExecuted enforces exactly-once execution per client session on each
-// replica: a repeated (client, seq) must be answered from the session cache,
-// not executed again.
-func (v *invariants) recordExecuted(s *Simulator, id raft.NodeID, cmd kv.Command, res kv.Result) {
-	if cmd.Seq == 0 || cmd.Kind == kv.KindGet || cmd.Kind == kv.KindScan {
-		return
-	}
-	m := v.executed[id]
-	if m == nil {
-		m = map[sessionKey]bool{}
-		v.executed[id] = m
-	}
-	k := sessionKey{client: cmd.Client, seq: cmd.Seq}
-	if m[k] && !res.Duplicate {
-		v.report(s, "exactly-once violated: client %d seq %d executed twice on node %d", cmd.Client, cmd.Seq, id)
-	}
-	m[k] = true
 }
 
 func (v *invariants) report(s *Simulator, format string, args ...any) {
@@ -84,22 +63,131 @@ func (v *invariants) report(s *Simulator, format string, args ...any) {
 	s.addErr(fmt.Errorf("%s", msg))
 }
 
-func (v *invariants) recordApply(idx raft.Index, e raft.Entry) {
-	if old, ok := v.firstApplied[idx]; ok {
-		if old.Term != e.Term || old.Type != e.Type || string(old.Data) != string(e.Data) {
-			// Signalled through a sentinel; checked in checkStep via this map.
-			v.firstApplied[idx] = raft.Entry{Term: 1<<63 - 1}
-			return
+func (v *invariants) recordGrant(term raft.Term, to, from raft.NodeID) {
+	k := grantKey{term: term, to: to}
+	if v.grants[k] == nil {
+		v.grants[k] = map[raft.NodeID]bool{}
+	}
+	v.grants[k][from] = true
+}
+
+// restarted forgets what is volatile. Terms and votes must not go backwards, but
+// the commit and applied indices restart at the snapshot.
+func (v *invariants) restarted(n *node) {
+	v.seenApplied[n.id] = n.applied
+	v.seenCommit[n.id] = n.applied
+	v.leaderTerm[n.id] = 0
+	delete(v.logVersion, n.id)
+	delete(v.executed, n.id)
+}
+
+// installed checks a state machine that was replaced by a snapshot.
+func (v *invariants) installed(s *Simulator, n *node) {
+	delete(v.executed, n.id)
+	v.checkState(s, n, n.applied)
+}
+
+// checkPromise verifies, as a message leaves, that the promise in it is already
+// on the sender's disk.
+func (v *invariants) checkPromise(s *Simulator, n *node, m raft.Message) {
+	switch {
+	case m.Kind == raft.MsgVoteResp && m.VoteGrant:
+		if n.dur.hard.Term != m.Term || n.dur.hard.VotedFor != m.To {
+			v.report(s, "node %d sent a vote for %d in term %d before it was durable", n.id, m.To, m.Term)
+		}
+	case m.Kind == raft.MsgVote:
+		if n.dur.hard.Term != m.Term || n.dur.hard.VotedFor != n.id {
+			v.report(s, "candidate %d asked for votes in term %d before its own vote was durable", n.id, m.Term)
+		}
+		if n.campaigned != m.Term {
+			n.campaigned = m.Term
+			if !m.Transfer && !n.preGranted {
+				v.report(s, "candidate %d raised its term to %d without winning a pre-vote", n.id, m.Term)
+			}
+			n.preGranted = false
+		}
+	case m.Kind == raft.MsgAppResp && m.Success:
+		if m.LastIndex > n.dur.last() {
+			v.report(s, "node %d acknowledged index %d, its disk ends at %d", n.id, m.LastIndex, n.dur.last())
 		}
 	}
-	if _, ok := v.firstApplied[idx]; !ok {
-		v.firstApplied[idx] = cloneEntry(e)
+}
+
+// recordExecuted enforces exactly-once execution per client session on each
+// replica: a repeated (client, seq) must be answered from the session cache,
+// not executed again.
+func (v *invariants) recordExecuted(s *Simulator, id raft.NodeID, cmd kv.Command, res kv.Result) {
+	if cmd.Seq == 0 {
+		return
 	}
-	if old, ok := v.committed[idx]; ok {
-		if old.Term != e.Term || old.Type != e.Type || string(old.Data) != string(e.Data) {
-			v.committed[idx] = raft.Entry{Term: 1<<63 - 1}
+	if v.executed[id] == nil {
+		v.executed[id] = map[sessionKey]bool{}
+	}
+	k := sessionKey{client: cmd.Client, seq: cmd.Seq}
+	if v.executed[id][k] && !res.Duplicate {
+		v.report(s, "exactly-once violated: client %d seq %d executed twice on node %d", cmd.Client, cmd.Seq, id)
+	}
+	v.executed[id][k] = true
+}
+
+// recordApply checks that every server applies the same entry at an index and
+// arrives at the same state.
+func (v *invariants) recordApply(s *Simulator, n *node, idx raft.Index, e raft.Entry) {
+	v.recordCommitted(s, n, idx, e)
+	v.checkState(s, n, idx)
+}
+
+func (v *invariants) checkState(s *Simulator, n *node, idx raft.Index) {
+	if idx == 0 || idx > raft.Index(len(v.committed)) {
+		return
+	}
+	ce := &v.committed[idx-1]
+	state := string(n.store.Fingerprint())
+	if ce.state == "" {
+		ce.state = state
+	} else if ce.state != state {
+		v.report(s, "state machine safety violated: node %d holds a different state after index %d", n.id, idx)
+	}
+}
+
+// recordCommitted notes the first commit of an index and compares later ones.
+func (v *invariants) recordCommitted(s *Simulator, n *node, idx raft.Index, e raft.Entry) {
+	if idx <= raft.Index(len(v.committed)) {
+		if !sameEntry(v.committed[idx-1].entry, e) {
+			v.report(s, "state machine safety violated: node %d committed a different entry at index %d", n.id, idx)
+		}
+		return
+	}
+	if idx != raft.Index(len(v.committed))+1 {
+		v.report(s, "node %d committed index %d, the next one is %d", n.id, idx, len(v.committed)+1)
+		return
+	}
+	// The rule of the protocol, counted independently: at the moment of commit
+	// the entry is on the disks of a majority of the voters.
+	if conf, _ := n.r.Conf(); n.r.State() == raft.StateLeader {
+		if !s.onQuorum(conf, func(m *node) bool { return m.dur.has(idx, e.Term) }) {
+			v.report(s, "leader %d committed index %d without a durable quorum", n.id, idx)
 		}
 	}
+	v.committed = append(v.committed, committedEntry{entry: cloneEntry(e), term: n.r.Term()})
+}
+
+// onQuorum evaluates a predicate over the voters of conf, both halves if joint.
+func (s *Simulator) onQuorum(conf raft.ConfState, ok func(*node) bool) bool {
+	holds := func(set []raft.NodeID) bool {
+		got := 0
+		for _, id := range set {
+			if m := s.nodes[id]; m != nil && ok(m) {
+				got++
+			}
+		}
+		return got*2 > len(set)
+	}
+	return holds(conf.Voters) && (len(conf.OldVoters) == 0 || holds(conf.OldVoters))
+}
+
+func sameConf(a, b raft.ConfState) bool {
+	return slices.Equal(a.OldVoters, b.OldVoters) && slices.Equal(a.Voters, b.Voters) && slices.Equal(a.Learners, b.Learners)
 }
 
 func cloneEntry(e raft.Entry) raft.Entry {
@@ -110,272 +198,204 @@ func sameEntry(a, b raft.Entry) bool {
 	return a.Term == b.Term && a.Type == b.Type && string(a.Data) == string(b.Data)
 }
 
-func sortedNodeIDs(s *Simulator) []raft.NodeID {
-	ids := make([]raft.NodeID, 0, len(s.nodes))
-	for id := range s.nodes {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return ids
-}
-
-func sortedIndexKeys(m map[raft.Index]raft.Entry) []raft.Index {
-	keys := make([]raft.Index, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	return keys
-}
-
 func (v *invariants) checkStep(s *Simulator) {
-	for _, id := range sortedIndexKeys(v.firstApplied) {
-		if v.firstApplied[id].Term == 1<<63-1 {
-			v.report(s, "state machine safety violation: conflicting entries applied at index %d", id)
-		}
-	}
-	for _, id := range sortedIndexKeys(v.committed) {
-		if v.committed[id].Term == 1<<63-1 {
-			v.report(s, "committed entry overwritten at index %d", id)
-		}
-	}
-
-	for _, nid := range sortedNodeIDs(s) {
-		n := s.nodes[nid]
+	logsChanged := false
+	for _, id := range s.ids {
+		n := s.nodes[id]
 		if !n.alive {
 			continue
 		}
-		r := n.r
-		term := r.Term()
-		if term < v.maxTerm[n.id] {
-			v.report(s, "monotonic terms violated: node %d went from term %d to %d", n.id, v.maxTerm[n.id], term)
-		}
-		v.maxTerm[n.id] = term
-
-		applied := r.AppliedIndex()
-		if applied < v.maxApplied[n.id] {
-			v.report(s, "applied index regressed on node %d: %d -> %d", n.id, v.maxApplied[n.id], applied)
-		}
-		v.maxApplied[n.id] = applied
-
-		if applied > r.CommitIndex() {
-			v.report(s, "node %d applied index %d exceeds commit index %d", n.id, applied, r.CommitIndex())
-		}
-		lg := r.Log()
-		if applied > lg.LastIndex() && applied != lg.BaseIndex() {
-			v.report(s, "node %d applied index %d beyond its log (last %d, base %d)", n.id, applied, lg.LastIndex(), lg.BaseIndex())
-		}
-		if lg.LastIndex() < lg.BaseIndex() {
-			v.report(s, "node %d log last index %d is before snapshot base %d", n.id, lg.LastIndex(), lg.BaseIndex())
-		}
-		for idx := lg.BaseIndex() + 1; idx <= lg.LastIndex(); idx++ {
-			e, ok := lg.At(idx)
-			if !ok {
-				v.report(s, "node %d has a hole in its log at index %d", n.id, idx)
-				break
-			}
-			if e.Term == 0 {
-				v.report(s, "node %d has a zero-term entry at index %d", n.id, idx)
-				break
-			}
-			if idx > lg.BaseIndex()+1 {
-				if prev, ok := lg.At(idx - 1); ok && e.Term < prev.Term {
-					v.report(s, "node %d log terms decrease at index %d", n.id, idx)
-					break
-				}
-			}
-		}
-
-		// Committed entries are immutable.
-		commit := r.CommitIndex()
-		if r.State() == raft.StateLeader && commit > v.prevCommit[n.id] && lg.TermAt(commit) != term {
-			v.report(s, "leader %d advanced commit to index %d from term %d, not its own term %d", n.id, commit, lg.TermAt(commit), term)
-		}
-		start := v.prevCommit[n.id] + 1
-		if start <= lg.BaseIndex() {
-			start = lg.BaseIndex() + 1
-		}
-		for idx := start; idx <= commit; idx++ {
-			e, ok := lg.At(idx)
-			if !ok {
-				continue
-			}
-			if old, ok := v.committed[idx]; ok && old.Term != 1<<63-1 {
-				if !sameEntry(old, e) {
-					v.committed[idx] = raft.Entry{Term: 1<<63 - 1}
-					v.report(s, "committed entry at index %d was replaced on node %d", idx, n.id)
-				}
-			} else if !ok {
-				v.committed[idx] = cloneEntry(e)
-			}
-		}
-		if commit > v.prevCommit[n.id] {
-			v.prevCommit[n.id] = commit
-		}
-
-		if r.State() == raft.StateLeader {
-			if prev, ok := v.leaders[term]; ok && prev != n.id {
-				v.report(s, "election safety violated: nodes %d and %d both led term %d", prev, n.id, term)
-			}
-			v.leaders[term] = n.id
-
-			// A leader must have won a real election in this term: a majority
-			// of voting members (including itself) must have granted it a vote
-			// after the term began.
-			if !r.InJointConsensus() {
-				voters := r.Membership().Voters
-				granted := 1
-				for _, id := range voters {
-					if id == n.id {
-						continue
-					}
-					if v.grants[grantKey{term: term, to: n.id}][id] {
-						granted++
-					}
-				}
-				if granted < len(voters)/2+1 {
-					v.report(s, "leader %d in term %d lacks a majority of votes in that term (%d/%d)", n.id, term, granted, len(voters))
-				}
-			}
-
-			// Leader completeness: every entry committed in an earlier term
-			// must be present in the new leader's log.
-			for _, idx := range sortedIndexKeys(v.committed) {
-				ce := v.committed[idx]
-				if ce.Term == 1<<63-1 || ce.Term >= term || idx <= lg.BaseIndex() {
-					continue
-				}
-				if idx > lg.LastIndex() || lg.TermAt(idx) != ce.Term {
-					v.report(s, "leader completeness violated: leader %d (term %d) lacks committed entry %d (term %d)", n.id, term, idx, ce.Term)
-					break
-				}
-			}
-
-			if v.lastLeader != n.id {
-				v.lastLeader = n.id
-				v.leaderSince = s.clock
-			}
+		v.checkNode(s, n)
+		if ver, ok := v.logVersion[id]; !ok || ver != n.r.Log().Version() {
+			v.logVersion[id] = n.r.Log().Version()
+			v.checkLog(s, n)
+			logsChanged = true
 		}
 	}
-	v.checkLogMatching(s)
-	if v.lastLeader != 0 {
-		l := s.nodes[v.lastLeader]
-		if l == nil || !l.alive || l.r.State() != raft.StateLeader {
-			v.lastLeader = 0
+	if logsChanged {
+		v.checkLogMatching(s)
+	}
+	if s.cfg.LeaseRead {
+		v.checkLeases(s)
+	}
+}
+
+func (v *invariants) checkNode(s *Simulator, n *node) {
+	r := n.r
+	term := r.Term()
+	if term < v.maxTerm[n.id] {
+		v.report(s, "monotonic terms violated: node %d went from term %d to %d", n.id, v.maxTerm[n.id], term)
+	}
+	v.maxTerm[n.id] = term
+
+	if n.applied < v.seenApplied[n.id] {
+		v.report(s, "applied index regressed on node %d: %d -> %d", n.id, v.seenApplied[n.id], n.applied)
+	}
+	v.seenApplied[n.id] = n.applied
+	commit := r.CommitIndex()
+	if n.applied > commit {
+		v.report(s, "node %d applied index %d exceeds commit index %d", n.id, n.applied, commit)
+	}
+	if commit > r.Log().LastIndex() {
+		v.report(s, "node %d commit index %d is beyond its log (%d)", n.id, commit, r.Log().LastIndex())
+	}
+
+	leading := r.State() == raft.StateLeader
+	was := v.leaderTerm[n.id]
+	v.leaderTerm[n.id] = 0
+	if leading {
+		v.leaderTerm[n.id] = term
+		if was != term {
+			v.checkNewLeader(s, n)
+		} else if commit > v.seenCommit[n.id] && r.Log().TermAt(commit) != term {
+			// Raft 5.4.2, seen from outside.
+			v.report(s, "leader %d advanced commit to index %d from term %d, not its own term %d", n.id, commit, r.Log().TermAt(commit), term)
 		}
+		if conf, committed := r.Conf(); committed && r.CommitIndex() > 0 && len(conf.OldVoters) == 0 &&
+			r.Log().TermAt(commit) == term && !r.IsVoter(n.id) {
+			v.report(s, "node %d still leads although it was removed from the cluster", n.id)
+		}
+	}
+	for idx := v.seenCommit[n.id] + 1; idx <= commit; idx++ {
+		if e, ok := r.Log().At(idx); ok {
+			v.recordCommitted(s, n, idx, e)
+		}
+	}
+	if commit > v.seenCommit[n.id] {
+		v.seenCommit[n.id] = commit
+	}
+}
+
+// checkNewLeader runs once per leader and term.
+func (v *invariants) checkNewLeader(s *Simulator, n *node) {
+	term, lg := n.r.Term(), n.r.Log()
+	s.cov["election won"]++
+	if prev, ok := v.leaders[term]; ok && prev != n.id {
+		v.report(s, "election safety violated: nodes %d and %d both led term %d", prev, n.id, term)
+	}
+	v.leaders[term] = n.id
+	conf, _ := n.r.Conf()
+	if len(conf.OldVoters) > 0 {
+		s.cov["election won in joint configuration"]++
+	}
+	if len(conf.Voters) == 1 && len(conf.OldVoters) == 0 {
+		s.cov["election won by a lone voter"]++
+	}
+	granted := v.grants[grantKey{term: term, to: n.id}]
+	if !s.onQuorum(conf, func(m *node) bool { return m.id == n.id || granted[m.id] }) {
+		v.report(s, "leader %d in term %d lacks a majority of votes in that term", n.id, term)
+	}
+	// Leader completeness: everything committed in an earlier term is in the
+	// new leader's log.
+	for i := len(v.committed) - 1; i >= 0; i-- {
+		idx, ce := raft.Index(i+1), v.committed[i]
+		if idx <= lg.BaseIndex() {
+			break
+		}
+		if ce.term < term && (idx > lg.LastIndex() || lg.TermAt(idx) != ce.entry.Term) {
+			v.report(s, "leader completeness violated: leader %d (term %d) lacks committed entry %d (term %d)", n.id, term, idx, ce.entry.Term)
+			break
+		}
+	}
+}
+
+func (v *invariants) checkLog(s *Simulator, n *node) {
+	lg := n.r.Log()
+	if n.dur.last() != lg.LastIndex() || n.dur.base != lg.BaseIndex() {
+		v.report(s, "node %d disk holds (%d,%d], memory (%d,%d]", n.id, n.dur.base, n.dur.last(), lg.BaseIndex(), lg.LastIndex())
+	}
+	if got, _ := n.r.Conf(); !sameConf(got, n.dur.conf(n.bootstrap)) {
+		v.report(s, "node %d uses configuration %v, the latest in its log is %v", n.id, got, n.dur.conf(n.bootstrap))
+	}
+	prev := lg.BaseTerm()
+	for idx := lg.BaseIndex() + 1; idx <= lg.LastIndex(); idx++ {
+		t := lg.TermAt(idx)
+		if t == 0 || t < prev {
+			v.report(s, "node %d log terms decrease at index %d", n.id, idx)
+			return
+		}
+		prev = t
 	}
 }
 
 // checkLogMatching verifies the Raft log matching property: if two logs contain
 // an entry with the same index and term, then every preceding entry is
-// identical. A rolling hash over the comparable suffix makes this linear in log
-// length per pair.
+// identical.
 func (v *invariants) checkLogMatching(s *Simulator) {
-	ids := make([]raft.NodeID, 0, len(s.nodes))
-	for id := range s.nodes {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	for i := 0; i < len(ids); i++ {
-		a := s.nodes[ids[i]]
+	for i, ida := range s.ids {
+		a := s.nodes[ida]
 		if !a.alive {
 			continue
 		}
-		for j := i + 1; j < len(ids); j++ {
-			b := s.nodes[ids[j]]
+		for _, idb := range s.ids[i+1:] {
+			b := s.nodes[idb]
 			if !b.alive {
 				continue
 			}
 			la, lb := a.r.Log(), b.r.Log()
-			start := la.BaseIndex()
-			if lb.BaseIndex() > start {
-				start = lb.BaseIndex()
+			lo, hi := la.BaseIndex(), la.LastIndex()
+			if lb.BaseIndex() > lo {
+				lo = lb.BaseIndex()
 			}
-			start++
-			last := la.LastIndex()
-			if lb.LastIndex() < last {
-				last = lb.LastIndex()
+			if lb.LastIndex() < hi {
+				hi = lb.LastIndex()
 			}
-			var ha, hb uint64 = 1469598103934665603, 1469598103934665603
-			for idx := start; idx <= last; idx++ {
-				ea, oka := la.At(idx)
-				eb, okb := lb.At(idx)
-				if !oka || !okb {
+			differ := raft.Index(0)
+			for idx := lo + 1; idx <= hi; idx++ {
+				ea, _ := la.At(idx)
+				eb, _ := lb.At(idx)
+				if !sameEntry(ea, eb) && differ == 0 {
+					differ = idx
+				}
+				if ea.Term == eb.Term && differ != 0 {
+					v.report(s, "log matching violated: nodes %d and %d agree on the term at index %d but differ at %d", a.id, b.id, idx, differ)
 					break
 				}
-				ha = hashEntry(ha, ea)
-				hb = hashEntry(hb, eb)
-				if ea.Term == eb.Term {
-					if !sameEntry(ea, eb) {
-						v.report(s, "log matching violated: nodes %d and %d differ at index %d with the same term %d", a.id, b.id, idx, ea.Term)
-						break
-					}
-					if ha != hb {
-						v.report(s, "log matching violated: nodes %d and %d have different prefixes at index %d", a.id, b.id, idx)
-						break
-					}
-				}
 			}
 		}
 	}
 }
 
-func hashEntry(h uint64, e raft.Entry) uint64 {
-	const prime = 1099511628211
-	step := func(x uint64) uint64 {
-		h ^= x
-		return h * prime
+// checkLeases looks for a lease that outlived its leader, whether or not a
+// client happens to read at that moment.
+func (v *invariants) checkLeases(s *Simulator) {
+	newest := s.newestLeader()
+	for _, n := range s.leaders() {
+		if idx, ok := n.r.ReadLease(s.cfg.LeaseSkew); ok && idx < raft.Index(len(v.committed)) {
+			v.report(s, "unsafe lease: node %d would read at index %d, but %d is committed", n.id, idx, len(v.committed))
+		}
+		if n.r.Term() < newest.r.Term() {
+			s.cov["deposed leader not yet aware"]++
+			if _, ok := n.r.ReadLease(s.cfg.LeaseSkew); ok {
+				v.report(s, "unsafe lease: node %d holds a lease in term %d while node %d leads term %d", n.id, n.r.Term(), newest.id, newest.r.Term())
+			}
+		}
 	}
-	h = step(uint64(e.Term))
-	h = step(uint64(e.Type))
-	for _, b := range e.Data {
-		h = step(uint64(b))
-	}
-	return h
 }
 
-func (v *invariants) checkFinal(s *Simulator) []error {
-	if s.clock-s.lastFault < int64(s.cfg.Options.ElectionTick*4) {
-		return nil
+// checkConverged runs after the calm phase. With no faults left the cluster must
+// have a leader, a settled configuration, equal replicas and no waiting client.
+func (v *invariants) checkConverged(s *Simulator) {
+	l := s.newestLeader()
+	if l == nil {
+		v.report(s, "no progress: no leader after %d calm ticks", s.cfg.Calm)
+		return
 	}
-	leader := s.findLeader()
-	if leader == nil {
-		return nil
+	conf, committed := l.r.Conf()
+	if len(conf.OldVoters) > 0 || !committed {
+		v.report(s, "no progress: leader %d is still changing its configuration", l.id)
 	}
-	// All voters reachable and alive: they must converge.
-	for _, nid := range sortedNodeIDs(s) {
-		n := s.nodes[nid]
-		if !n.alive || n.learner || !n.r.IsVoter(n.id) {
-			continue
-		}
-		if leader.id != n.id && (!s.canReach(leader.id, n.id) || !s.canReach(n.id, leader.id)) {
-			return nil
-		}
+	if l.r.CommitIndex() != l.r.Log().LastIndex() {
+		v.report(s, "no progress: leader %d committed %d of %d", l.id, l.r.CommitIndex(), l.r.Log().LastIndex())
 	}
-	var errs []error
-	for _, nid := range sortedNodeIDs(s) {
-		n := s.nodes[nid]
-		if !n.alive || n.learner || !n.r.IsVoter(n.id) {
-			continue
-		}
-		min := leader.r.CommitIndex()
-		if n.r.CommitIndex() < min {
-			min = n.r.CommitIndex()
-		}
-		ll := leader.r.Log()
-		nl := n.r.Log()
-		for idx := raft.Index(1); idx <= min; idx++ {
-			if idx <= ll.BaseIndex() || idx <= nl.BaseIndex() {
-				continue
-			}
-			if ll.TermAt(idx) != nl.TermAt(idx) {
-				errs = append(errs, fmt.Errorf("nodes %d and %d disagree at committed index %d (terms %d vs %d)", leader.id, n.id, idx, ll.TermAt(idx), nl.TermAt(idx)))
-				break
-			}
-		}
-		if leader.r.CommitIndex() >= 20 && n.r.CommitIndex()+20 < leader.r.CommitIndex() {
-			errs = append(errs, fmt.Errorf("no progress: node %d commit %d lags leader %d commit %d", n.id, n.r.CommitIndex(), leader.id, leader.r.CommitIndex()))
+	for _, id := range append(append([]raft.NodeID(nil), conf.Voters...), conf.Learners...) {
+		if n := s.nodes[id]; n.applied != l.applied {
+			v.report(s, "no progress: node %d applied %d, leader %d applied %d", id, n.applied, l.id, l.applied)
 		}
 	}
-	return errs
+	for _, c := range s.clients {
+		if c.out != nil {
+			v.report(s, "no progress: client %d has waited since tick %d", c.id, c.out.invoke)
+		}
+	}
 }

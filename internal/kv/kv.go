@@ -5,7 +5,6 @@ package kv
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -73,16 +72,31 @@ type Result struct {
 type session struct {
 	LastSeq uint64
 	LastRes Result
+	Used    uint64 // value of the store's write counter at the last use
 }
+
+// MaxSessions bounds the session table. When a new client would exceed it, the
+// session that has been idle longest is expired. Expiry depends only on the
+// applied commands, so every replica expires the same session at the same index.
+const MaxSessions = 4096
+
+// Errors reported in Result.Err for a session command that was not executed.
+const (
+	ErrSessionExpired = "session expired"
+	ErrStaleSequence  = "stale session sequence"
+)
 
 // Store is the state machine. It is safe for concurrent readers.
 type Store struct {
-	mu       sync.RWMutex
-	data     map[string]string
-	sessions map[uint64]*session
-	watchers map[uint64]*Watcher
-	nextID   uint64
-	dedupe   bool
+	mu           sync.RWMutex
+	data         map[string]string
+	sessions     map[uint64]*session
+	watchers     map[uint64]*Watcher
+	nextID       uint64
+	writes       uint64 // session commands applied; orders sessions by last use
+	max          int
+	dedupe       bool
+	dropSessions bool
 }
 
 // New returns an empty store with session de-duplication enabled.
@@ -92,12 +106,23 @@ func New() *Store {
 		sessions: map[uint64]*session{},
 		watchers: map[uint64]*Watcher{},
 		dedupe:   true,
+		max:      MaxSessions,
+	}
+}
+
+// SetMaxSessions changes the session bound. Every replica must use one value.
+func (s *Store) SetMaxSessions(n int) {
+	if n > 0 {
+		s.max = n
 	}
 }
 
 // DisableDedupe plants the "skip session de-duplication" bug for mutation
 // testing.
 func (s *Store) DisableDedupe() { s.dedupe = false }
+
+// DropSessions plants the "snapshot without the session table" bug.
+func (s *Store) DropSessions() { s.dropSessions = true }
 
 // Get reads a key outside Raft. Callers must first establish a linearizable
 // read index; the daemon only calls it once reads have caught up.
@@ -135,29 +160,51 @@ func (s *Store) Apply(cmd Command) Result {
 	defer s.mu.Unlock()
 
 	if s.dedupe && cmd.Seq != 0 {
-		if sess := s.sessions[cmd.Client]; sess != nil && cmd.Seq <= sess.LastSeq {
+		sess := s.sessions[cmd.Client]
+		switch {
+		case sess == nil && cmd.Seq > 1:
+			// The client has written before, so its session was expired and an
+			// earlier copy of this command may already have run. Executing it
+			// could run it twice.
+			return Result{Err: ErrSessionExpired}
+		case sess != nil && cmd.Seq == sess.LastSeq:
 			res := sess.LastRes
 			res.Duplicate = true
 			return res
+		case sess != nil && cmd.Seq < sess.LastSeq:
+			// Only the latest result is kept. Answering with it would hand the
+			// caller the result of a different command.
+			return Result{Duplicate: true, Err: ErrStaleSequence}
 		}
 	}
 
 	res := s.applyLocked(cmd)
 
 	if s.dedupe && cmd.Seq != 0 {
-		sess := s.sessions[cmd.Client]
-		if sess == nil {
-			sess = &session{}
-			s.sessions[cmd.Client] = sess
+		if s.sessions[cmd.Client] == nil && len(s.sessions) >= s.max {
+			s.expireLocked()
 		}
-		sess.LastSeq = cmd.Seq
-		sess.LastRes = res
+		s.writes++
+		s.sessions[cmd.Client] = &session{LastSeq: cmd.Seq, LastRes: res, Used: s.writes}
 	}
 
 	if res.OK && (cmd.Kind == KindPut || cmd.Kind == KindCAS || cmd.Kind == KindDelete) {
 		s.notifyLocked(cmd.Key)
 	}
 	return res
+}
+
+// expireLocked drops the least recently used session. Used values are unique, so
+// the choice does not depend on map order.
+func (s *Store) expireLocked() {
+	var victim uint64
+	oldest := ^uint64(0)
+	for id, sess := range s.sessions {
+		if sess.Used < oldest {
+			oldest, victim = sess.Used, id
+		}
+	}
+	delete(s.sessions, victim)
 }
 
 func (s *Store) applyLocked(cmd Command) Result {
@@ -240,39 +287,103 @@ func (s *Store) notifyLocked(key string) {
 	}
 }
 
-// Snapshot serialises data and sessions.
-func (s *Store) Snapshot() []byte {
+// Snapshot serialises data and sessions. The encoding is binary because keys and
+// values are arbitrary bytes, and sorted so that equal states give equal images.
+func (s *Store) Snapshot() []byte { return s.encode(!s.dropSessions) }
+
+// Fingerprint is the full state, for comparing replicas.
+func (s *Store) Fingerprint() []byte { return s.encode(true) }
+
+func (s *Store) encode(withSessions bool) []byte {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	img := image{Data: s.data, Sessions: map[uint64]session{}}
-	for id, sess := range s.sessions {
-		img.Sessions[id] = *sess
+	b := binary.AppendUvarint(nil, s.writes)
+	keys := make([]string, 0, len(s.data))
+	for k := range s.data {
+		keys = append(keys, k)
 	}
-	b, _ := json.Marshal(img)
+	sort.Strings(keys)
+	b = binary.AppendUvarint(b, uint64(len(keys)))
+	for _, k := range keys {
+		b = appendString(b, k)
+		b = appendString(b, s.data[k])
+	}
+	ids := make([]uint64, 0, len(s.sessions))
+	for id := range s.sessions {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if !withSessions {
+		ids = nil
+	}
+	b = binary.AppendUvarint(b, uint64(len(ids)))
+	for _, id := range ids {
+		sess := s.sessions[id]
+		b = binary.AppendUvarint(b, id)
+		b = binary.AppendUvarint(b, sess.LastSeq)
+		b = binary.AppendUvarint(b, sess.Used)
+		b = appendString(b, string(sess.LastRes.Encode()))
+	}
 	return b
 }
 
-type image struct {
-	Data     map[string]string  `json:"data"`
-	Sessions map[uint64]session `json:"sessions"`
-}
-
-// Restore replaces all state from a snapshot.
+// Restore replaces all state from a snapshot. The store is unchanged on error.
 func (s *Store) Restore(b []byte) error {
-	var img image
-	if err := json.Unmarshal(b, &img); err != nil {
+	writes, b, err := readUvarint(b)
+	if err != nil {
 		return err
+	}
+	n, b, err := readUvarint(b)
+	if err != nil {
+		return err
+	}
+	data := map[string]string{}
+	for ; n > 0; n-- {
+		var k, v string
+		if k, b, err = readString(b); err != nil {
+			return err
+		}
+		if v, b, err = readString(b); err != nil {
+			return err
+		}
+		data[k] = v
+	}
+	if n, b, err = readUvarint(b); err != nil {
+		return err
+	}
+	sessions := map[uint64]*session{}
+	for ; n > 0; n-- {
+		var id uint64
+		var raw string
+		sess := &session{}
+		if id, b, err = readUvarint(b); err != nil {
+			return err
+		}
+		if sess.LastSeq, b, err = readUvarint(b); err != nil {
+			return err
+		}
+		if sess.Used, b, err = readUvarint(b); err != nil {
+			return err
+		}
+		if raw, b, err = readString(b); err != nil {
+			return err
+		}
+		if sess.LastRes, err = DecodeResult([]byte(raw)); err != nil {
+			return err
+		}
+		sessions[id] = sess
+	}
+	if len(b) != 0 {
+		return errors.New("trailing bytes in snapshot")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data = img.Data
-	if s.data == nil {
-		s.data = map[string]string{}
-	}
-	s.sessions = map[uint64]*session{}
-	for id, sess := range img.Sessions {
-		cp := sess
-		s.sessions[id] = &cp
+	s.writes, s.data, s.sessions = writes, data, sessions
+	for _, w := range s.watchers {
+		select {
+		case w.C <- struct{}{}:
+		default:
+		}
 	}
 	return nil
 }

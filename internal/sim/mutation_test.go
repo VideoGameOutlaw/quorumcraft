@@ -2,100 +2,94 @@ package sim
 
 import (
 	"reflect"
+	"runtime"
+	"sync"
 	"testing"
 )
 
-const mutationHorizon = 120
+// mutationHorizon bounds the search. Every planted bug has to be found by the
+// same chaos runs the correct code passes, with no tailored schedule.
+const mutationHorizon = 1500
 
 func mutationConfig(bug string, seed int64) Config {
-	nodes := 3
-	switch bug {
-	case "commit-no-quorum", "commit-prev-term", "forget-reset-votes":
-		nodes = 5
-	}
-	cfg := Config{
-		Seed: seed, Nodes: nodes, Ticks: 500, Clients: 3,
-		DropRate: 6, DupRate: 6, MaxDelay: 4,
-		SnapEvery: 40,
-		Nemesis:   Chaos(nodes, 500, seed),
-		Bug:       bug,
-	}
-	if bug == "commit-prev-term" || bug == "wrong-conflict" {
-		cfg.Options.MaxBatch = 2
-	}
-	if bug == "commit-no-quorum" {
-		cfg.Nemesis = []NemesisAction{
-			{Time: 100, Action: "minority_leader"},
-			{Time: 320, Action: "heal"},
-		}
-	}
-	switch bug {
-	case "lease-no-clock":
-		cfg.LeaseRead = true
-		cfg.LeaseSkew = 15
-		cfg.Clients = 4
-		cfg.Nemesis = []NemesisAction{
-			{Time: 90, Action: "isolate_leader"},
-			{Time: 210, Action: "heal"},
-		}
-	case "skip-session-dedupe":
-		cfg.Retry = 5
-		cfg.Clients = 4
-	}
+	cfg := ChaosConfig(seed)
+	cfg.Bug = bug
 	return cfg
 }
 
-// TestMutationDetection is the mutation test for the checker: every planted
-// bug must be caught within a bounded number of seeds, while the unmodified
-// code passes. The seed at which each bug is first detected is logged so the
-// numbers in the README come from a real run.
-func TestMutationDetection(t *testing.T) {
-	for _, bug := range ApplyBugNames {
-		bug := bug
-		t.Run(bug, func(t *testing.T) {
-			first := int64(0)
-			for seed := int64(1); seed <= mutationHorizon; seed++ {
-				s := New(mutationConfig(bug, seed))
+// firstFailure runs seeds 1..limit in parallel and returns the lowest one that
+// fails, with its first error.
+func firstFailure(limit int64, config func(seed int64) Config) (int64, error) {
+	return firstFailureObserved(limit, config, func(*Simulator) {})
+}
+
+func firstFailureObserved(limit int64, config func(seed int64) Config, observe func(*Simulator)) (int64, error) {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	next, best := int64(1), limit+1
+	var bestErr error
+	for w := 0; w < runtime.GOMAXPROCS(0); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				seed := next
+				next++
+				stop := seed > limit || seed > best
+				mu.Unlock()
+				if stop {
+					return
+				}
+				s := New(config(seed))
 				s.Run()
-				if len(s.Check()) > 0 {
-					first = seed
-					break
+				observe(s)
+				if errs := s.Check(); len(errs) > 0 {
+					mu.Lock()
+					if seed < best {
+						best, bestErr = seed, errs[0]
+					}
+					mu.Unlock()
 				}
 			}
-			if first == 0 {
-				t.Fatalf("%s not detected within %d seeds", bug, mutationHorizon)
+		}()
+	}
+	wg.Wait()
+	if bestErr == nil {
+		return 0, nil
+	}
+	return best, bestErr
+}
+
+// TestMutationDetection is the test of the tests: every planted bug must be
+// rejected within a bounded number of seeds. The seeds and the violations are
+// logged so that the table in the README comes from a real run.
+func TestMutationDetection(t *testing.T) {
+	if raceEnabled {
+		t.Skip("single-threaded per seed; run without -race")
+	}
+	for _, bug := range BugNames {
+		t.Run(bug, func(t *testing.T) {
+			seed, err := firstFailure(mutationHorizon, func(seed int64) Config { return mutationConfig(bug, seed) })
+			if err == nil {
+				t.Fatalf("not detected within %d seeds", mutationHorizon)
 			}
-			t.Logf("%-22s detected at seed %d", bug, first)
+			t.Logf("| %s | %d | %.110s |", bug, seed, err)
 		})
 	}
 }
 
 func TestDeterminism(t *testing.T) {
-	configs := []Config{
-		{Seed: 99, Nodes: 3, Ticks: 300, Clients: 3, Nemesis: Chaos(3, 300, 99), Trace: true},
-		func() Config {
-			c := mutationConfig("commit-no-quorum", 1)
-			c.Trace = true
-			return c
-		}(),
-	}
-	for _, cfg := range configs {
-		a := New(cfg)
+	for _, cfg := range []Config{ChaosConfig(99), ChaosConfig(7), mutationConfig("commit-no-quorum", 1)} {
+		cfg.Trace = true
+		a, b := New(cfg), New(cfg)
 		a.Run()
-		b := New(cfg)
 		b.Run()
 		if !reflect.DeepEqual(a.History(), b.History()) {
 			t.Fatalf("identical seeds produced different histories (seed %d)", cfg.Seed)
 		}
-		ta, tb := a.Trace(), b.Trace()
-		if !reflect.DeepEqual(ta.Frames, tb.Frames) {
-			t.Fatalf("identical seeds produced different frames (seed %d)", cfg.Seed)
-		}
-		if !reflect.DeepEqual(ta.Messages, tb.Messages) {
-			t.Fatalf("identical seeds produced different messages (seed %d)", cfg.Seed)
-		}
-		if !reflect.DeepEqual(ta.Faults, tb.Faults) {
-			t.Fatalf("identical seeds produced different faults (seed %d)", cfg.Seed)
+		if !reflect.DeepEqual(a.Trace(), b.Trace()) {
+			t.Fatalf("identical seeds produced different traces (seed %d)", cfg.Seed)
 		}
 		if !reflect.DeepEqual(a.Check(), b.Check()) {
 			t.Fatalf("identical seeds produced different check results (seed %d)", cfg.Seed)

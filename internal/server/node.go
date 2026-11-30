@@ -38,16 +38,22 @@ type Config struct {
 	Logger        *slog.Logger
 }
 
-type sessionKey struct {
-	client uint64
-	seq    uint64
+// pendingWrite waits for the log entry proposed for it. A different term at that
+// index means another leader replaced the entry.
+type pendingWrite struct {
+	term raft.Term
+	req  request
 }
 
 type readReq struct {
-	id    uint64
 	index raft.Index
 	req   request
 }
+
+// ErrOutcomeUnknown is returned when leadership was lost while a write was in
+// flight: it may or may not take effect. Retrying with the same session and
+// sequence is safe.
+var ErrOutcomeUnknown = errors.New("leadership lost, outcome unknown")
 
 // Node is a running server.
 type Node struct {
@@ -68,11 +74,14 @@ type Node struct {
 	ticker   *time.Ticker
 	httpSrv  *http.Server
 
-	pending      map[sessionKey][]request
+	pending      map[raft.Index]pendingWrite
 	pendingReads map[uint64]readReq
 	waitingReads []request
 	waitingApply []readReq
-	nextReadID   atomic.Uint64
+	nextReadID   uint64
+	applied      raft.Index // what the store reflects; the raft core counts a batch ahead
+	leadTerm     raft.Term  // term in which the waiting requests were accepted
+	failed       error      // first durability error; the node is fail-stop
 
 	leaderID atomic.Uint64
 	isLeader atomic.Bool
@@ -124,7 +133,7 @@ func New(cfg Config) (*Node, error) {
 		requests:     make(chan request, 256),
 		stopCh:       make(chan struct{}),
 		runDone:      make(chan struct{}),
-		pending:      map[sessionKey][]request{},
+		pending:      map[raft.Index]pendingWrite{},
 		pendingReads: map[uint64]readReq{},
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
@@ -136,7 +145,7 @@ func New(cfg Config) (*Node, error) {
 	}
 	n.wal = w
 
-	hard, _, err := readHardState(cfg.DataDir)
+	hard, hasHard, err := readHardState(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("read hardstate: %w", err)
 	}
@@ -155,6 +164,11 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read wal: %w", err)
 	}
+	if !hasHard && len(entries) > 0 {
+		// Every entry was written after a term was recorded. Starting from term
+		// zero would let this server vote twice.
+		return nil, errors.New("hard state is missing but the wal has entries")
+	}
 	var logEntries []raft.Entry
 	prev := uint64(snap.Index)
 	for _, e := range entries {
@@ -168,20 +182,21 @@ func New(cfg Config) (*Node, error) {
 		ent.Term = raft.Term(binaryTerm(e.Data))
 		ent.Type = raft.EntryType(binaryType(e.Data))
 		ent.Data = entryPayload(e.Data)
+		if ent.Term < snap.Term || (len(logEntries) > 0 && ent.Term < logEntries[len(logEntries)-1].Term) {
+			return nil, fmt.Errorf("wal term goes back to %d at index %d", ent.Term, e.Index)
+		}
 		logEntries = append(logEntries, ent)
 		prev = e.Index
 	}
 	opts := raft.Options{ElectionTick: cfg.ElectionTick, HeartbeatTick: cfg.HeartbeatTick, MaxBatch: 64, SnapshotChunk: 32 * 1024}
 	rng := rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)*7919))
-	n.raft = raft.Restore(cfg.ID, mem, opts, rng, hard, logEntries, snap.Index, snap.Term, snap.Index)
+	n.raft = raft.Restore(cfg.ID, mem, opts, rng, hard, snap, logEntries)
 	n.transport = newTransport(cfg.ID, cfg.Addr, cfg.Peers, n, n.logger)
 
+	n.applied = snap.Index
 	n.metrics.term.Store(int64(hard.Term))
 	n.metrics.commit.Store(int64(snap.Index))
 	n.metrics.applied.Store(int64(snap.Index))
-	if hasSnap {
-		n.raft.SetSnapshot(snap)
-	}
 	return n, nil
 }
 
@@ -232,11 +247,32 @@ func (n *Node) run() {
 			n.retryReads()
 			n.maybeSnapshot()
 		}
+		if n.failed != nil {
+			n.failStop()
+			return
+		}
 		n.refreshState()
 	}
 }
 
+// failStop ends the node after a durability error. Once a write to disk has
+// failed, nothing this server says about its state can be trusted, so it goes
+// silent, as a crashed server would. A restart recovers from what did reach disk.
+func (n *Node) failStop() {
+	n.logger.Error("stopping after a durability error", "err", n.failed)
+	n.metrics.persistErrs.Add(1)
+	n.stopped.Store(true)
+	n.isLeader.Store(false)
+	n.leaderID.Store(0)
+	n.dropWaiting()
+	go n.Stop()
+}
+
 func (n *Node) refreshState() {
+	if n.raft.State() != raft.StateLeader || n.raft.Term() != n.leadTerm {
+		n.dropWaiting()
+		n.leadTerm = n.raft.Term()
+	}
 	n.metrics.term.Store(int64(n.raft.Term()))
 	n.metrics.commit.Store(int64(n.raft.CommitIndex()))
 	n.metrics.applied.Store(int64(n.raft.AppliedIndex()))
@@ -251,6 +287,24 @@ func (n *Node) refreshState() {
 	}
 }
 
+// dropWaiting answers every request that only the old leadership could finish.
+func (n *Node) dropWaiting() {
+	for idx, w := range n.pending {
+		delete(n.pending, idx)
+		w.req.reply <- kv.Result{Err: ErrOutcomeUnknown.Error()}
+	}
+	for id, rr := range n.pendingReads {
+		delete(n.pendingReads, id)
+		rr.req.reply <- kv.Result{Err: ErrNotLeader.Error()}
+	}
+	for _, req := range n.waitingReads {
+		req.reply <- kv.Result{Err: ErrNotLeader.Error()}
+	}
+	n.waitingReads = nil
+	// waitingApply is left alone: those reads were confirmed and only need the
+	// local state machine to catch up.
+}
+
 func (n *Node) leaderAddr() string {
 	id := raft.NodeID(n.leaderID.Load())
 	if id == 0 || id == n.cfg.ID {
@@ -259,51 +313,39 @@ func (n *Node) leaderAddr() string {
 	return n.cfg.Peers[id]
 }
 
+// process carries out effects in order. A failed write stops it at once, so no
+// message that depends on that write leaves the server.
 func (n *Node) process(effects []raft.Effect) {
 	for _, e := range effects {
+		if n.failed != nil {
+			return
+		}
 		switch e.Kind {
 		case raft.EffectPersistHardState:
-			if err := writeHardState(n.cfg.DataDir, e.HardState); err != nil {
-				n.metrics.persistErrs.Add(1)
-				n.logger.Error("persist hard state", "err", err)
-			}
+			n.must("hard state", writeHardState(n.cfg.DataDir, e.HardState))
 		case raft.EffectPersistEntries:
 			records := make([]wal.Entry, 0, len(e.Entries))
 			for i, ent := range e.Entries {
 				records = append(records, wal.Entry{Index: uint64(e.From) + uint64(i), Data: encodeEntry(ent)})
 			}
-			if err := n.wal.AppendBatch(records); err != nil {
-				n.metrics.persistErrs.Add(1)
-				n.logger.Error("wal append", "err", err)
-			}
-			if err := n.wal.Sync(); err != nil {
-				n.metrics.persistErrs.Add(1)
-				n.logger.Error("wal sync", "err", err)
-			}
+			n.must("wal append", n.wal.AppendBatch(records))
+			n.must("wal sync", n.wal.Sync())
 		case raft.EffectPersistTruncate:
-			if err := n.wal.Truncate(uint64(e.Index)); err != nil {
-				n.metrics.persistErrs.Add(1)
-				n.logger.Error("wal truncate", "err", err)
-			}
-			if err := n.wal.Sync(); err != nil {
-				n.metrics.persistErrs.Add(1)
-				n.logger.Error("wal sync", "err", err)
-			}
+			n.must("wal truncate", n.wal.Truncate(uint64(e.Index)))
 		case raft.EffectPersistSnapshot:
-			if err := writeSnapshot(n.cfg.DataDir, e.Snapshot); err != nil {
-				n.metrics.persistErrs.Add(1)
-				n.logger.Error("write snapshot", "err", err)
-			}
-			if err := n.wal.Compact(uint64(e.Snapshot.Index)); err != nil {
-				n.logger.Warn("wal compact", "err", err)
+			n.must("snapshot", writeSnapshot(n.cfg.DataDir, e.Snapshot))
+			if n.failed == nil {
+				if err := n.wal.Compact(uint64(e.Snapshot.Index)); err != nil {
+					n.logger.Warn("wal compact", "err", err)
+				}
 			}
 		case raft.EffectInstallSnapshot:
 			if len(e.Snapshot.Data) > 0 {
-				if err := n.store.Restore(e.Snapshot.Data); err != nil {
-					n.logger.Error("restore snapshot", "err", err)
-				}
+				n.must("restore snapshot", n.store.Restore(e.Snapshot.Data))
 			}
+			n.applied = e.Snapshot.Index
 			n.metrics.snapshots.Add(1)
+			n.serveApplied()
 		case raft.EffectSend:
 			n.transport.Send(e.Target, e.Message)
 		case raft.EffectApply:
@@ -314,36 +356,57 @@ func (n *Node) process(effects []raft.Effect) {
 	}
 }
 
+func (n *Node) must(what string, err error) {
+	if err != nil && n.failed == nil {
+		n.failed = fmt.Errorf("%s: %w", what, err)
+	}
+}
+
 func (n *Node) apply(e raft.Effect) {
 	n.metrics.applies.Add(1)
+	n.applied = e.Index
+	var res kv.Result
 	if e.Entry.Type == raft.EntryNormal {
 		cmd, err := kv.DecodeCommand(e.Entry.Data)
-		if err == nil {
-			res := n.store.Apply(cmd)
-			key := sessionKey{client: cmd.Client, seq: cmd.Seq}
-			if reqs, ok := n.pending[key]; ok {
-				delete(n.pending, key)
-				for _, req := range reqs {
-					req.reply <- res
-				}
-			}
-		} else {
+		if err != nil {
+			// Every replica decodes the same bytes the same way, so skipping is
+			// consistent.
 			n.logger.Warn("bad command entry", "index", e.Index, "err", err)
+			res.Err = "undecodable command"
+		} else {
+			res = n.store.Apply(cmd)
 		}
 	}
-	// Fulfil reads whose read index has now been applied.
-	if len(n.waitingApply) > 0 {
-		remaining := n.waitingApply[:0]
-		for _, rr := range n.waitingApply {
-			if n.raft.AppliedIndex() >= rr.index {
-				val, found := n.store.Get(rr.req.cmd.Key)
-				rr.req.reply <- kv.Result{OK: true, Found: found, Value: val}
-			} else {
-				remaining = append(remaining, rr)
-			}
+	if w, ok := n.pending[e.Index]; ok {
+		delete(n.pending, e.Index)
+		if w.term != e.Entry.Term {
+			res = kv.Result{Err: ErrOutcomeUnknown.Error()}
 		}
-		n.waitingApply = remaining
+		w.req.reply <- res
 	}
+	n.serveApplied()
+}
+
+// serveApplied answers reads whose read index has now been applied.
+func (n *Node) serveApplied() {
+	remaining := n.waitingApply[:0]
+	for _, rr := range n.waitingApply {
+		if n.applied >= rr.index {
+			n.answerRead(rr.req)
+		} else {
+			remaining = append(remaining, rr)
+		}
+	}
+	n.waitingApply = remaining
+}
+
+func (n *Node) answerRead(req request) {
+	if req.cmd.Kind == kv.KindScan {
+		req.reply <- kv.Result{OK: true, Pairs: n.store.Scan(req.cmd.Key, req.cmd.Limit)}
+		return
+	}
+	val, found := n.store.Get(req.cmd.Key)
+	req.reply <- kv.Result{OK: true, Found: found, Value: val}
 }
 
 func (n *Node) readReady(e raft.Effect) {
@@ -353,35 +416,33 @@ func (n *Node) readReady(e raft.Effect) {
 	}
 	delete(n.pendingReads, e.ReadID)
 	rr.index = e.Index
-	if n.raft.AppliedIndex() >= e.Index {
-		cmd := rr.req.cmd
-		if cmd.Kind == kv.KindScan {
-			rr.req.reply <- kv.Result{OK: true, Pairs: n.store.Scan(cmd.Key, cmd.Limit)}
-		} else {
-			val, found := n.store.Get(cmd.Key)
-			rr.req.reply <- kv.Result{OK: true, Found: found, Value: val}
-		}
-		return
-	}
 	n.waitingApply = append(n.waitingApply, rr)
+	n.serveApplied()
+}
+
+// startRead opens a ReadIndex round. It reports false if the leader has not yet
+// committed an entry of its own term.
+func (n *Node) startRead(req request) bool {
+	n.nextReadID++
+	// Register first: a lone voter confirms the read in the same call.
+	n.pendingReads[n.nextReadID] = readReq{req: req}
+	eff := n.raft.ReadIndex(n.nextReadID)
+	if len(eff) == 0 {
+		delete(n.pendingReads, n.nextReadID)
+		return false
+	}
+	n.process(eff)
+	return true
 }
 
 func (n *Node) retryReads() {
-	if len(n.waitingReads) == 0 {
-		return
-	}
-	var pending []request
-	for _, req := range n.waitingReads {
-		id := n.nextReadID.Add(1)
-		eff := n.raft.ReadIndex(id)
-		if len(eff) == 0 {
-			pending = append(pending, req)
-			continue
+	waiting := n.waitingReads
+	n.waitingReads = nil
+	for _, req := range waiting {
+		if !n.startRead(req) {
+			n.waitingReads = append(n.waitingReads, req)
 		}
-		n.pendingReads[id] = readReq{id: id, req: req}
-		n.process(eff)
 	}
-	n.waitingReads = pending
 }
 
 func (n *Node) handleRequest(req request) {
@@ -390,32 +451,25 @@ func (n *Node) handleRequest(req request) {
 		req.reply <- kv.Result{Err: ErrNotLeader.Error()}
 		return
 	}
-	cmd := req.cmd
-	if cmd.Kind == kv.KindGet || cmd.Kind == kv.KindScan {
-		id := n.nextReadID.Add(1)
-		eff := n.raft.ReadIndex(id)
-		if len(eff) == 0 {
+	n.leadTerm = n.raft.Term()
+	if req.cmd.Kind == kv.KindGet || req.cmd.Kind == kv.KindScan {
+		if !n.startRead(req) {
 			// A new leader must commit its no-op first; retry on the next tick.
 			n.waitingReads = append(n.waitingReads, req)
-			return
 		}
-		n.pendingReads[id] = readReq{id: id, req: req}
-		n.process(eff)
 		return
 	}
-	key := sessionKey{client: cmd.Client, seq: cmd.Seq}
-	if reqs, exists := n.pending[key]; exists {
-		// The same session request is already in flight; attach this waiter so
-		// both connections see the same result.
-		n.pending[key] = append(reqs, req)
-		return
-	}
-	eff := n.raft.Propose(cmd.Encode())
+	index := n.raft.Log().LastIndex() + 1
+	term := n.raft.Term()
+	eff := n.raft.Propose(req.cmd.Encode())
 	if len(eff) == 0 {
 		req.reply <- kv.Result{Err: ErrNotLeader.Error()}
 		return
 	}
-	n.pending[key] = []request{req}
+	// Keyed by log position, not by session: requests without a session, or a
+	// retry of a request whose first entry was lost, are entries of their own,
+	// and the state machine removes duplicates.
+	n.pending[index] = pendingWrite{term: term, req: req}
 	n.metrics.proposals.Add(1)
 	n.process(eff)
 }

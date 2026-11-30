@@ -7,7 +7,10 @@ on:
 
 jobs:
   go:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -20,6 +23,8 @@ jobs:
         run: go vet ./...
       - name: test (race, short)
         run: go test -race -short ./...
+      - name: test (mutations, 5,000-seed soak, kill -9 cluster)
+        run: go test -timeout 20m ./...
       - name: build
         run: go build ./...
 

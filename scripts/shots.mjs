@@ -46,16 +46,16 @@ async function shot(name, viewport, hash, action) {
 
 await mkdir('docs', { recursive: true });
 await mkdir('test-results', { recursive: true });
-await shot('docs/hero.png', { width: 1440, height: 900 }, '#s=1&t=100&p=0', async (page) => {
+await shot('docs/hero.png', { width: 1440, height: 900 }, '#s=1&t=130&p=0', async (page) => {
   const btn = page.locator('#event-list button').first();
-  if (await btn.count()) await btn.click();
+  if (await btn.count()) await btn.dispatchEvent('click');
 });
 await shot('docs/mobile.png', { width: 390, height: 844 }, '#s=0&p=0');
-await shot('candidate-bug.png', { width: 1440, height: 900 }, '#s=3&t=300&p=0');
+await shot('candidate-bug.png', { width: 1440, height: 900 }, '#s=3&t=180&p=0');
 await shot('candidate-snap.png', { width: 1440, height: 900 }, '#s=2&t=236&p=0');
-await shot('mobile-sheet.png', { width: 390, height: 844 }, '#s=1&t=100&p=0', async (page) => {
+await shot('mobile-sheet.png', { width: 390, height: 844 }, '#s=1&t=130&p=0', async (page) => {
   const btn = page.locator('#event-list button').first();
-  if (await btn.count()) await btn.click();
+  if (await btn.count()) await btn.dispatchEvent('click');
 });
 
 await browser.close();

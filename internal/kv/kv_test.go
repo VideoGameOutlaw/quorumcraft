@@ -41,17 +41,18 @@ func TestPutGetCASDeleteScan(t *testing.T) {
 
 func TestSessionDedupeExactlyOnce(t *testing.T) {
 	s := New()
-	cmd := Command{Client: 7, Seq: 1, Kind: KindCAS, Key: "k", Old: "0", Value: "1"}
-	_ = cmd
 	s.Apply(Command{Client: 7, Seq: 1, Kind: KindPut, Key: "k", Value: "1"})
 	// Retry the same request: it must not overwrite a later value.
 	s.Apply(Command{Client: 7, Seq: 2, Kind: KindPut, Key: "k", Value: "2"})
 	r := s.Apply(Command{Client: 7, Seq: 1, Kind: KindPut, Key: "k", Value: "1"})
-	if !r.OK {
-		t.Fatal("deduped result should replay cached OK")
+	if !r.Duplicate {
+		t.Fatalf("late retry was not recognised: %+v", r)
 	}
 	if v, _ := s.Get("k"); v != "2" {
 		t.Fatalf("dedupe failed, value = %q", v)
+	}
+	if r := s.Apply(Command{Client: 7, Seq: 2, Kind: KindPut, Key: "k", Value: "2"}); !r.OK || !r.Duplicate {
+		t.Fatalf("a retry of the latest command should replay its result: %+v", r)
 	}
 
 	// A different client with the same seq is a different session.
@@ -63,20 +64,81 @@ func TestSessionDedupeExactlyOnce(t *testing.T) {
 
 func TestSnapshotRestorePreservesSessions(t *testing.T) {
 	s := New()
-	s.Apply(Command{Client: 1, Seq: 10, Kind: KindPut, Key: "x", Value: "v10"})
-	img := s.Snapshot()
-
+	s.Apply(Command{Client: 1, Seq: 1, Kind: KindPut, Key: "x", Value: "v1"})
+	s.Apply(Command{Client: 1, Seq: 2, Kind: KindCAS, Key: "x", Old: "nope", Value: "z"})
 	s2 := New()
-	if err := s2.Restore(img); err != nil {
+	if err := s2.Restore(s.Snapshot()); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := s2.Get("x"); !ok || v != "v10" {
-		t.Fatalf("restored value = %q,%v", v, ok)
+	if v, ok := s2.Get("x"); !ok || v != "v1" {
+		t.Fatalf("restored x=%q %v", v, ok)
 	}
-	// Replaying seq 10 must be deduped, not reapplied.
-	s2.Apply(Command{Client: 1, Seq: 10, Kind: KindPut, Key: "x", Value: "old"})
-	if v, _ := s2.Get("x"); v != "v10" {
-		t.Fatalf("session not restored: %q", v)
+	s2.Apply(Command{Client: 2, Seq: 1, Kind: KindPut, Key: "x", Value: "other"})
+	r := s2.Apply(Command{Client: 1, Seq: 2, Kind: KindCAS, Key: "x", Old: "other", Value: "z"})
+	if !r.Duplicate || r.OK || r.Value != "v1" {
+		t.Fatalf("retry after restore must return the first result, got %+v", r)
+	}
+	if v, _ := s2.Get("x"); v != "other" {
+		t.Fatalf("retry re-executed: x=%q", v)
+	}
+}
+
+// Keys and values are arbitrary bytes. A JSON image replaced invalid UTF-8.
+func TestSnapshotIsBinarySafe(t *testing.T) {
+	s := New()
+	key, val := "k\xff\xfe", "\x80\x00\xc3"
+	s.Apply(Command{Client: 1, Seq: 1, Kind: KindPut, Key: key, Value: val})
+	s2 := New()
+	if err := s2.Restore(s.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s2.Get(key); !ok || got != val {
+		t.Fatalf("got %q %v", got, ok)
+	}
+	img := s.Snapshot()
+	for i := 0; i < len(img); i++ {
+		if New().Restore(img[:i]) == nil {
+			t.Fatalf("truncated image of %d bytes was accepted", i)
+		}
+	}
+}
+
+func TestOldSequenceIsNotAnsweredWithAnotherResult(t *testing.T) {
+	s := New()
+	s.Apply(Command{Client: 1, Seq: 1, Kind: KindCAS, Key: "k", Old: "x", Value: "y"}) // fails
+	s.Apply(Command{Client: 1, Seq: 2, Kind: KindPut, Key: "k", Value: "v"})           // succeeds
+	r := s.Apply(Command{Client: 1, Seq: 1, Kind: KindCAS, Key: "k", Old: "v", Value: "y"})
+	if r.OK || r.Err != ErrStaleSequence {
+		t.Fatalf("late duplicate of seq 1 got the result of seq 2: %+v", r)
+	}
+}
+
+func TestSessionExpiryIsDeterministicAndSafe(t *testing.T) {
+	a, b := New(), New()
+	a.SetMaxSessions(3)
+	b.SetMaxSessions(3)
+	for i := uint64(1); i <= 3; i++ {
+		c := Command{Client: i, Seq: 1, Kind: KindPut, Key: "k", Value: "v"}
+		a.Apply(c)
+		b.Apply(c)
+	}
+	// Replica b continues from a snapshot of a, so expiry order must survive it.
+	if err := b.Restore(a.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Store{a, b} {
+		s.Apply(Command{Client: 1, Seq: 2, Kind: KindPut, Key: "k", Value: "w"}) // refresh 1
+		s.Apply(Command{Client: 9, Seq: 1, Kind: KindPut, Key: "k", Value: "n"}) // expires 2
+		r := s.Apply(Command{Client: 2, Seq: 2, Kind: KindPut, Key: "k", Value: "late"})
+		if r.OK || r.Err != ErrSessionExpired {
+			t.Fatalf("command of an expired session ran: %+v", r)
+		}
+		if v, _ := s.Get("k"); v != "n" {
+			t.Fatalf("k=%q", v)
+		}
+	}
+	if string(a.Snapshot()) != string(b.Snapshot()) {
+		t.Fatal("replicas diverged")
 	}
 }
 

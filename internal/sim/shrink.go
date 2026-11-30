@@ -15,6 +15,8 @@ type Scenario struct {
 	Nemesis   []NemesisAction `json:"nemesis"`
 	Bug       string          `json:"bug,omitempty"`
 	Violation string          `json:"violation"`
+
+	base Config
 }
 
 // Script renders the nemesis as the textual script language.
@@ -26,27 +28,20 @@ func (s Scenario) Script() string {
 	return b.String()
 }
 
-// Fails reports whether the scenario reproduces a failure.
-func (s Scenario) Fails() bool {
-	cfg := Config{
-		Seed: s.Seed, Nodes: s.Nodes, Clients: s.Clients, Ticks: s.Ticks,
-		Nemesis:  append([]NemesisAction(nil), s.Nemesis...),
-		Bug:      s.Bug,
-		DropRate: 5, DupRate: 5, MaxDelay: 4, SnapEvery: 40,
-	}
-	sim := New(cfg)
-	sim.Run()
-	return len(sim.Check()) > 0
+// Config returns the run this scenario describes.
+func (s Scenario) Config() Config {
+	cfg := s.base
+	cfg.Seed, cfg.Nodes, cfg.Clients, cfg.Ticks, cfg.Bug = s.Seed, s.Nodes, s.Clients, s.Ticks, s.Bug
+	cfg.Nemesis = s.Nemesis
+	cfg.Trace = false
+	return cfg
 }
 
+// Fails reports whether the scenario reproduces a failure.
+func (s Scenario) Fails() bool { return len(s.run()) > 0 }
+
 func (s Scenario) run() []error {
-	cfg := Config{
-		Seed: s.Seed, Nodes: s.Nodes, Clients: s.Clients, Ticks: s.Ticks,
-		Nemesis:  append([]NemesisAction(nil), s.Nemesis...),
-		Bug:      s.Bug,
-		DropRate: 5, DupRate: 5, MaxDelay: 4, SnapEvery: 40,
-	}
-	sim := New(cfg)
+	sim := New(s.Config())
 	sim.Run()
 	return sim.Check()
 }
@@ -55,31 +50,10 @@ func (s Scenario) run() []error {
 // script, tick count and client count while preserving the failure. The result
 // is deterministic and replays exactly.
 func Shrink(cfg Config) (*Scenario, bool) {
-	base := Config{
-		Seed: cfg.Seed, Nodes: cfg.Nodes, Clients: cfg.Clients, Ticks: cfg.Ticks,
-		Nemesis:  append([]NemesisAction(nil), cfg.Nemesis...),
-		Bug:      cfg.Bug,
-		DropRate: cfg.DropRate, DupRate: cfg.DupRate,
-		MinDelay: cfg.MinDelay, MaxDelay: cfg.MaxDelay, SnapEvery: cfg.SnapEvery,
-	}
-	if base.Clients == 0 {
-		base.Clients = 3
-	}
-	if base.DropRate == 0 {
-		base.DropRate = 5
-	}
-	if base.DupRate == 0 {
-		base.DupRate = 5
-	}
-	if base.MaxDelay == 0 {
-		base.MaxDelay = 4
-	}
-	if base.SnapEvery == 0 {
-		base.SnapEvery = 40
-	}
+	cfg = cfg.withDefaults()
 	s := Scenario{
-		Seed: base.Seed, Nodes: base.Nodes, Clients: base.Clients, Ticks: base.Ticks,
-		Nemesis: base.Nemesis, Bug: base.Bug,
+		Seed: cfg.Seed, Nodes: cfg.Nodes, Clients: cfg.Clients, Ticks: cfg.Ticks,
+		Nemesis: cfg.Nemesis, Bug: cfg.Bug, base: cfg,
 	}
 	errs := s.run()
 	if len(errs) == 0 {
@@ -106,10 +80,6 @@ func Shrink(cfg Config) (*Scenario, bool) {
 
 	// Shrink the tick count with a binary search on the last failing tick.
 	lo, hi := int64(1), s.Ticks
-	if !s.Fails() {
-		// Should not happen, but avoid returning a non-reproducing scenario.
-		return &s, true
-	}
 	for lo < hi {
 		mid := (lo + hi) / 2
 		trial := s
@@ -120,7 +90,13 @@ func Shrink(cfg Config) (*Scenario, bool) {
 			lo = mid + 1
 		}
 	}
-	s.Ticks = lo
+	// Failing is not strictly monotonic in the length of the run, so keep the
+	// result of the search only if it reproduces.
+	shorter := s
+	shorter.Ticks = lo
+	if shorter.Fails() {
+		s = shorter
+	}
 
 	// Shrink client count.
 	for n := 1; n < s.Clients; n++ {
@@ -131,5 +107,6 @@ func Shrink(cfg Config) (*Scenario, bool) {
 			break
 		}
 	}
+	s.Violation = s.run()[0].Error()
 	return &s, true
 }

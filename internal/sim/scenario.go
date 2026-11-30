@@ -3,6 +3,8 @@ package sim
 import (
 	"fmt"
 	"strings"
+
+	"github.com/VideoGameOutlaw/quorumcraft/internal/checker"
 )
 
 // BuildScenarios returns the four curated traces embedded in docs/index.html.
@@ -46,7 +48,7 @@ func PartitionedLeaderTrace() Trace {
 	})
 	s.Run()
 	t := *s.Trace()
-	t.DefaultTick = 100
+	t.DefaultTick = 130
 	return t
 }
 
@@ -78,26 +80,40 @@ func PlantedCommitBugTrace() Trace {
 		DropRate: 5, DupRate: 5, MaxDelay: 4, SnapEvery: 40,
 		Nemesis: []NemesisAction{
 			{Time: 100, Action: "minority_leader"},
-			{Time: 340, Action: "heal"},
+			{Time: 200, Action: "heal"},
 		},
 	}
-	shrunk, ok := Shrink(cfg)
-	desc := "A planted bug lets the leader commit after a single follower acknowledges. A minority leader commits an entry that the new majority never sees; leader completeness and state-machine safety reject the history."
-	if ok {
-		desc += fmt.Sprintf(" Shrunk to seed %d, %d ticks, %d clients, nemesis %q.", shrunk.Seed, shrunk.Ticks, shrunk.Clients, strings.TrimSpace(shrunk.Script()))
-		cfg.Seed = shrunk.Seed
-		cfg.Ticks = shrunk.Ticks
-		cfg.Clients = shrunk.Clients
-		cfg.Nemesis = shrunk.Nemesis
+	desc := "A planted bug lets the leader commit after a single follower acknowledges. The simulator counts durable copies itself and rejects that commit at once. The run then continues to show why: the minority leader's entry is committed, the other side of the partition elects a leader that never saw it, and the two histories collide."
+	if shrunk, ok := Shrink(cfg); ok {
+		script := strings.Join(strings.Fields(shrunk.Script()), " ")
+		if script == "" {
+			script = "no scripted fault, only lost messages"
+		}
+		desc += fmt.Sprintf(" The first violation shrunk to seed %d, %d ticks, %d clients, nemesis: %s.", shrunk.Seed, shrunk.Ticks, shrunk.Clients, script)
 	}
+	cfg.Ticks = collisionTick(cfg) + 30
 	cfg.Desc = desc
 	s := New(cfg)
 	s.Run()
-	errs := s.Check()
 	t := *s.Trace()
-	for _, err := range errs {
-		t.Violations = append(t.Violations, err.Error())
+	if err := checker.Check(s.History()); err != nil {
+		t.Violations = append(t.Violations, "linearizability: "+err.Error())
 	}
 	t.DefaultTick = cfg.Ticks * 3 / 5
 	return t
+}
+
+// collisionTick is when two servers first commit different entries.
+func collisionTick(cfg Config) int64 {
+	cfg.Trace = true
+	s := New(cfg)
+	for s.clock < cfg.Ticks {
+		s.Step()
+		for _, err := range s.errs {
+			if strings.Contains(err.Error(), "different entry") {
+				return s.clock
+			}
+		}
+	}
+	return cfg.Ticks
 }

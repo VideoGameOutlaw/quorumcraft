@@ -11,7 +11,7 @@ import (
 	"github.com/VideoGameOutlaw/quorumcraft/internal/raft"
 )
 
-const snapshotMagic = "QSNP"
+const snapshotMagic = "QSN2"
 
 type diskHard struct {
 	Term     raft.Term   `json:"term"`
@@ -38,14 +38,22 @@ func readHardState(dir string) (raft.HardState, bool, error) {
 	return raft.HardState{Term: d.Term, VotedFor: d.VotedFor}, true, nil
 }
 
+// Snapshot file layout: magic(4) crc(4) index(8) term(8) confLen(4) conf data.
+// The checksum covers everything after itself.
+const snapshotHeader = 28
+
 func writeSnapshot(dir string, snap raft.Snapshot) error {
-	// layout: magic(4) index(8) term(8) crc(4) data
-	buf := make([]byte, 24+len(snap.Data))
+	conf, err := json.Marshal(snap.Conf)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, snapshotHeader, snapshotHeader+len(conf)+len(snap.Data))
 	copy(buf[0:4], snapshotMagic)
-	binary.LittleEndian.PutUint64(buf[4:12], uint64(snap.Index))
-	binary.LittleEndian.PutUint64(buf[12:20], uint64(snap.Term))
-	binary.LittleEndian.PutUint32(buf[20:24], crc32.Checksum(snap.Data, castagnoli))
-	copy(buf[24:], snap.Data)
+	binary.LittleEndian.PutUint64(buf[8:16], uint64(snap.Index))
+	binary.LittleEndian.PutUint64(buf[16:24], uint64(snap.Term))
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(conf)))
+	buf = append(append(buf, conf...), snap.Data...)
+	binary.LittleEndian.PutUint32(buf[4:8], crc32.Checksum(buf[8:], castagnoli))
 	return writeFileAtomic(filepath.Join(dir, "snapshot"), buf)
 }
 
@@ -57,17 +65,25 @@ func readSnapshot(dir string) (raft.Snapshot, bool, error) {
 	if err != nil {
 		return raft.Snapshot{}, false, err
 	}
-	if len(b) < 24 || string(b[0:4]) != snapshotMagic {
+	if len(b) < snapshotHeader || string(b[0:4]) != snapshotMagic {
 		return raft.Snapshot{}, false, fmt.Errorf("bad snapshot header")
 	}
-	index := raft.Index(binary.LittleEndian.Uint64(b[4:12]))
-	term := raft.Term(binary.LittleEndian.Uint64(b[12:20]))
-	crc := binary.LittleEndian.Uint32(b[20:24])
-	data := b[24:]
-	if crc32.Checksum(data, castagnoli) != crc {
+	if crc32.Checksum(b[8:], castagnoli) != binary.LittleEndian.Uint32(b[4:8]) {
 		return raft.Snapshot{}, false, fmt.Errorf("snapshot checksum mismatch")
 	}
-	return raft.Snapshot{Index: index, Term: term, Data: data}, true, nil
+	snap := raft.Snapshot{
+		Index: raft.Index(binary.LittleEndian.Uint64(b[8:16])),
+		Term:  raft.Term(binary.LittleEndian.Uint64(b[16:24])),
+	}
+	n := int(binary.LittleEndian.Uint32(b[24:28]))
+	if n > len(b)-snapshotHeader {
+		return raft.Snapshot{}, false, fmt.Errorf("bad snapshot header")
+	}
+	if err := json.Unmarshal(b[snapshotHeader:snapshotHeader+n], &snap.Conf); err != nil {
+		return raft.Snapshot{}, false, fmt.Errorf("snapshot configuration: %w", err)
+	}
+	snap.Data = b[snapshotHeader+n:]
+	return snap, true, nil
 }
 
 func writeFileAtomic(path string, data []byte) error {

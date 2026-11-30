@@ -29,6 +29,7 @@ type Log struct {
 	baseIndex Index
 	baseTerm  Term
 	entries   []Entry
+	version   uint64 // bumped by every change
 }
 
 // BaseIndex is the snapshot index; entries before it are gone.
@@ -90,11 +91,13 @@ func (l *Log) Slice(lo, hi Index) []Entry {
 
 // Append adds entries after the last index.
 func (l *Log) Append(entries ...Entry) {
+	l.version++
 	l.entries = append(l.entries, entries...)
 }
 
 // Truncate removes every entry at or after index from.
 func (l *Log) Truncate(from Index) {
+	l.version++
 	if from <= l.baseIndex {
 		l.entries = nil
 		return
@@ -107,6 +110,7 @@ func (l *Log) Truncate(from Index) {
 
 // Restore replaces the log with a snapshot (discarding all entries).
 func (l *Log) Restore(s Snapshot) {
+	l.version++
 	l.baseIndex = s.Index
 	l.baseTerm = s.Term
 	l.entries = nil
@@ -115,6 +119,7 @@ func (l *Log) Restore(s Snapshot) {
 // Compact discards entries through idx while keeping any suffix, which is what
 // a locally created snapshot needs (unlike Restore, which supersedes the log).
 func (l *Log) Compact(idx Index, term Term) {
+	l.version++
 	if idx <= l.baseIndex {
 		return
 	}
@@ -139,6 +144,9 @@ func (l *Log) UpToDate(lastIndex Index, lastTerm Term) bool {
 	}
 	return lastIndex >= l.LastIndex()
 }
+
+// Version changes whenever the log does, so callers can cache derived facts.
+func (l *Log) Version() uint64 { return l.version }
 
 // Clone returns an independent copy of the log.
 func (l *Log) Clone() Log {

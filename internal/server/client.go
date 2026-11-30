@@ -12,6 +12,12 @@ import (
 // ErrNotLeader is returned by the daemon when no leader is known.
 var ErrNotLeader = errors.New("not leader")
 
+// MaxCommand is the largest accepted request, in bytes.
+const MaxCommand = 1 << 20
+
+// ErrTooLarge is returned for a request above MaxCommand.
+var ErrTooLarge = errors.New("command too large")
+
 func encodeRequest(forwarded bool, cmd kv.Command) []byte {
 	b := cmd.Encode()
 	out := make([]byte, len(b)+1)
@@ -27,6 +33,9 @@ func decodeRequest(b []byte) (bool, kv.Command, error) {
 		return false, kv.Command{}, errors.New("empty request")
 	}
 	cmd, err := kv.DecodeCommand(b[1:])
+	if err == nil && (cmd.Kind < kv.KindGet || cmd.Kind > kv.KindWatch) {
+		err = errors.New("unknown command kind")
+	}
 	return b[0] == 1, cmd, err
 }
 
@@ -42,8 +51,15 @@ func (n *Node) serveClient(conn net.Conn, body []byte) {
 		writeFrame(conn, append([]byte{kindReply}, kv.Result{Err: err.Error()}.Encode()...))
 		return
 	}
+	if len(body) > MaxCommand {
+		// A command that does not fit a peer frame would be logged here and
+		// never replicate, blocking everything behind it.
+		writeFrame(conn, append([]byte{kindReply}, kv.Result{Err: ErrTooLarge.Error()}.Encode()...))
+		return
+	}
 	if cmd.Kind == kv.KindWatch {
 		n.serveWatch(conn, cmd, forwarded)
+		conn.Close() // a watch is the last request on its connection
 		return
 	}
 	res := n.submit(cmd, forwarded)
@@ -64,9 +80,15 @@ func (n *Node) serveWatch(conn net.Conn, cmd kv.Command, forwarded bool) {
 				go func() {
 					select {
 					case <-n.stopCh:
-						c.Close()
 					case <-stopForward:
 					}
+					c.Close()
+				}()
+				go func() {
+					// The subscriber sends nothing more; this read ends when it
+					// goes away, and takes the upstream connection with it.
+					conn.Read(make([]byte, 1))
+					c.Close()
 				}()
 				if err := writeFrame(c, append([]byte{kindRequest}, encodeRequest(true, cmd)...)); err == nil {
 					for {
@@ -209,6 +231,12 @@ func (c *Client) Watch(cmd kv.Command, fn func(kv.Result) bool) error {
 		}
 		c.conn = conn
 	}
+	// The stream ends only with the connection.
+	defer func() {
+		c.conn.Close()
+		c.conn = nil
+	}()
+	c.conn.SetDeadline(time.Time{})
 	cmd.Kind = kv.KindWatch
 	payload := append([]byte{kindRequest}, encodeRequest(false, cmd)...)
 	if err := writeFrame(c.conn, payload); err != nil {

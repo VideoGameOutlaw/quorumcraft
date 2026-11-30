@@ -1,6 +1,9 @@
 package sim
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 func TestMembershipLearnerChurn(t *testing.T) {
 	s := New(Config{
@@ -72,7 +75,7 @@ func TestBasicClusterElectsAndCommits(t *testing.T) {
 		t.Fatalf("leader committed nothing")
 	}
 	done := 0
-	for _, op := range s.history {
+	for _, op := range s.History().Ops {
 		if op.Response >= 0 {
 			done++
 		}
@@ -82,58 +85,30 @@ func TestBasicClusterElectsAndCommits(t *testing.T) {
 	}
 }
 
-func TestChaosSweep(t *testing.T) {
-	for seed := int64(1); seed <= 200; seed++ {
-		cfg := Config{
-			Seed: seed, Nodes: 3, Ticks: 400, Clients: 3,
-			DropRate: 5, DupRate: 5, MaxDelay: 4,
-			Nemesis: Chaos(3, 400, seed),
-		}
-		s := New(cfg)
-		s.Run()
-		for _, err := range s.Check() {
-			t.Errorf("seed %d: %v", seed, err)
-		}
-	}
-}
-
-func TestChaosFiveNodes(t *testing.T) {
-	for seed := int64(1); seed <= 100; seed++ {
-		cfg := Config{
-			Seed: seed, Nodes: 5, Ticks: 450, Clients: 4,
-			DropRate: 5, DupRate: 5, MaxDelay: 4,
-			Nemesis: Chaos(5, 450, seed),
-		}
-		s := New(cfg)
-		s.Run()
-		for _, err := range s.Check() {
-			t.Errorf("seed %d: %v", seed, err)
-		}
-	}
-}
-
-// TestManySeeds is the long soak. Run it with -short to skip in a hurry.
-func TestManySeeds(t *testing.T) {
-	if testing.Short() {
-		t.Skip("long soak")
-	}
-	// The race detector is roughly an order of magnitude slower; sample fewer
-	// seeds there so `go test -race ./...` still finishes in a reasonable time.
+// TestChaosSoak is the long run. With -short it samples the same seeds.
+func TestChaosSoak(t *testing.T) {
 	limit := int64(5000)
-	if raceEnabled {
+	switch {
+	case testing.Short():
+		limit = 400
+	case raceEnabled: // roughly an order of magnitude slower
 		limit = 300
 	}
-	t.Logf("soak: %d seeds (race=%v)", limit, raceEnabled)
-	for seed := int64(1); seed <= limit; seed++ {
-		cfg := Config{
-			Seed: seed, Nodes: 3, Ticks: 400, Clients: 3,
-			DropRate: 5, DupRate: 5, MaxDelay: 4,
-			Nemesis: Chaos(3, 400, seed),
-		}
-		s := New(cfg)
-		s.Run()
-		if errs := s.Check(); len(errs) > 0 {
-			t.Fatalf("seed %d: %v", seed, errs[0])
+	var mu sync.Mutex
+	cov := Coverage{}
+	seed, err := firstFailureObserved(limit, ChaosConfig, func(s *Simulator) {
+		mu.Lock()
+		cov.Add(s.Coverage())
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("seed %d: %v", seed, err)
+	}
+	t.Logf("%d seeds\n%s", limit, cov.Table())
+	// Each of these is a state whose handling the suite claims to test.
+	for _, k := range RareStates {
+		if cov[k] == 0 {
+			t.Errorf("no run reached: %s", k)
 		}
 	}
 }

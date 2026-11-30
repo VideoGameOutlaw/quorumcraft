@@ -11,25 +11,19 @@ import (
 	"github.com/VideoGameOutlaw/quorumcraft/internal/raft"
 )
 
-type outbound struct {
-	to      raft.NodeID
-	payload []byte
-}
-
-type peerConn struct {
+// peer is one outgoing connection with its own queue and goroutine, so a peer
+// that is slow or unreachable never delays messages to the others.
+type peer struct {
 	addr string
-	mu   sync.Mutex
-	conn net.Conn
+	out  chan []byte
 }
 
 // Transport moves Raft messages and client requests over TCP on a single port.
 type Transport struct {
 	id      raft.NodeID
 	addr    string
-	peers   map[raft.NodeID]string
 	ln      net.Listener
-	out     chan outbound
-	conns   map[raft.NodeID]*peerConn
+	out     map[raft.NodeID]*peer
 	inbound map[net.Conn]struct{}
 	mu      sync.Mutex
 	node    *Node
@@ -39,12 +33,18 @@ type Transport struct {
 }
 
 func newTransport(id raft.NodeID, addr string, peers map[raft.NodeID]string, node *Node, logger *slog.Logger) *Transport {
-	return &Transport{
-		id: id, addr: addr, peers: peers, node: node,
-		out: make(chan outbound, 1024), conns: map[raft.NodeID]*peerConn{},
+	t := &Transport{
+		id: id, addr: addr, node: node,
+		out:     map[raft.NodeID]*peer{},
 		inbound: map[net.Conn]struct{}{},
 		done:    make(chan struct{}), logger: logger,
 	}
+	for pid, paddr := range peers {
+		if pid != id {
+			t.out[pid] = &peer{addr: paddr, out: make(chan []byte, 256)}
+		}
+	}
+	return t
 }
 
 func (t *Transport) Start() error {
@@ -54,9 +54,11 @@ func (t *Transport) Start() error {
 	}
 	t.ln = ln
 	t.addr = ln.Addr().String()
-	t.wg.Add(2)
+	t.wg.Add(1 + len(t.out))
 	go t.acceptLoop()
-	go t.sendLoop()
+	for _, p := range t.out {
+		go t.sendLoop(p)
+	}
 	return nil
 }
 
@@ -71,11 +73,18 @@ func (t *Transport) acceptLoop() {
 			select {
 			case <-t.done:
 				return
-			default:
+			case <-time.After(20 * time.Millisecond): // e.g. out of descriptors
 				continue
 			}
 		}
 		t.mu.Lock()
+		select {
+		case <-t.done: // Stop has already closed the others
+			t.mu.Unlock()
+			conn.Close()
+			return
+		default:
+		}
 		t.inbound[conn] = struct{}{}
 		t.mu.Unlock()
 		t.wg.Add(1)
@@ -108,6 +117,11 @@ func (t *Transport) serveConn(conn net.Conn) {
 				t.logger.Warn("bad raft frame", "err", err)
 				continue
 			}
+			if msg.To != t.id {
+				// Another node used to listen here, or the peer map is wrong.
+				t.logger.Warn("raft message for another node", "to", msg.To, "from", msg.From)
+				continue
+			}
 			select {
 			case t.node.inbox <- msg:
 			case <-t.done:
@@ -121,80 +135,47 @@ func (t *Transport) serveConn(conn net.Conn) {
 	}
 }
 
-func (t *Transport) sendLoop() {
+func (t *Transport) sendLoop(p *peer) {
 	defer t.wg.Done()
+	var conn net.Conn
+	defer func() {
+		if conn != nil {
+			conn.Close()
+		}
+	}()
 	for {
+		var payload []byte
 		select {
 		case <-t.done:
 			return
-		case m := <-t.out:
-			t.deliver(m)
+		case payload = <-p.out:
 		}
-	}
-}
-
-func (t *Transport) deliver(m outbound) {
-	pc := t.peerConn(m.to)
-	if pc == nil {
-		return
-	}
-	if err := t.writePeer(pc, m.payload); err != nil {
-		t.dropConn(m.to, pc)
-		// One retry with a fresh connection.
-		pc = t.peerConn(m.to)
-		if pc == nil {
-			return
+		// One retry: the first write on a connection the peer has closed is the
+		// one that discovers it.
+		for attempt := 0; attempt < 2; attempt++ {
+			if conn == nil {
+				c, err := net.DialTimeout("tcp", p.addr, time.Second)
+				if err != nil {
+					break // Raft retransmits
+				}
+				conn = c
+			}
+			conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if err := writeFrame(conn, payload); err == nil {
+				break
+			}
+			conn.Close()
+			conn = nil
 		}
-		if err := t.writePeer(pc, m.payload); err != nil {
-			t.dropConn(m.to, pc)
-		}
-	}
-}
-
-func (t *Transport) writePeer(pc *peerConn, payload []byte) error {
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
-	if pc.conn == nil {
-		conn, err := net.DialTimeout("tcp", pc.addr, 2*time.Second)
-		if err != nil {
-			return err
-		}
-		pc.conn = conn
-	}
-	pc.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if err := writeFrame(pc.conn, payload); err != nil {
-		pc.conn.Close()
-		pc.conn = nil
-		return err
-	}
-	return nil
-}
-
-func (t *Transport) peerConn(id raft.NodeID) *peerConn {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if pc := t.conns[id]; pc != nil {
-		return pc
-	}
-	addr := t.peers[id]
-	if addr == "" {
-		return nil
-	}
-	pc := &peerConn{addr: addr}
-	t.conns[id] = pc
-	return pc
-}
-
-func (t *Transport) dropConn(id raft.NodeID, pc *peerConn) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.conns[id] == pc {
-		delete(t.conns, id)
 	}
 }
 
 // Send enqueues a Raft message.
 func (t *Transport) Send(to raft.NodeID, msg raft.Message) {
+	p := t.out[to]
+	if p == nil {
+		return
+	}
 	b, err := json.Marshal(msg)
 	if err != nil {
 		return
@@ -203,10 +184,9 @@ func (t *Transport) Send(to raft.NodeID, msg raft.Message) {
 	payload[0] = kindRaft
 	copy(payload[1:], b)
 	select {
-	case t.out <- outbound{to: to, payload: payload}:
-	case <-t.done:
+	case p.out <- payload:
 	default:
-		t.logger.Warn("send queue full, dropping message", "to", to, "kind", msg.Kind.String())
+		// A full queue means the peer is unreachable; Raft tolerates the loss.
 	}
 }
 
@@ -217,14 +197,6 @@ func (t *Transport) Stop() {
 		t.ln.Close()
 	}
 	t.mu.Lock()
-	for _, pc := range t.conns {
-		pc.mu.Lock()
-		if pc.conn != nil {
-			pc.conn.Close()
-		}
-		pc.mu.Unlock()
-	}
-	t.conns = map[raft.NodeID]*peerConn{}
 	for conn := range t.inbound {
 		conn.Close()
 	}

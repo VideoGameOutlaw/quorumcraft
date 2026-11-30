@@ -31,10 +31,16 @@ still allows predecessor checks at the snapshot boundary.
   the simulator, configurable in the daemon).
 - A node first campaigns for a **pre-vote** using term `T+1` without changing
   its own term. A peer grants only when it has an up-to-date log and has not
-  heard from a leader within an election timeout. A partitioned node therefore
-  cannot force a healthy leader to step down by returning with a larger term.
+  acknowledged a leader within an election timeout. A partitioned node therefore
+  cannot force a healthy leader to step down by returning with a larger term. A
+  grant echoes the prospective term, so a late grant does not count later.
 - Only after winning the pre-vote does the node increment its term, vote for
   itself, persist the vote, and send `Vote` requests.
+- A real vote request is ignored, term included, while the server is bound by
+  that same promise (thesis 4.2.3), unless the current leader started the
+  election by a transfer. The promise is tracked apart from the election timer,
+  survives term changes, and is assumed after a restart.
+- Votes do not depend on the voter's own idea of the membership (4.1).
 - The log comparison is the Raft 5.4.1 rule: higher last term wins; on a tie,
   the longer log wins.
 - A leader runs **check-quorum**: if it has not heard from a voting majority
@@ -54,7 +60,10 @@ matches; otherwise it returns a conflict hint.
 The follower's fast backtracking uses the first index of the conflicting term,
 or `lastIndex+1` when the leader is ahead, or `baseIndex+1` when the follower
 compacted past the leader's position. The leader sets `Next` from the hint and
-retries. A successful reply acknowledges only the range the RPC covered
+retries, one probe at a time. Once a probe succeeds the leader pipelines: it
+advances `Next` as it sends. A rejection, or a heartbeat interval without any
+progress, returns it to probing. A late rejection never moves `Next` below what
+is known to match. A successful reply acknowledges only the range the RPC covered
 (`prev + len(entries)`), never a possibly divergent suffix.
 
 The commit rule is deliberately conservative:
@@ -73,33 +82,42 @@ can never be applied.
 
 ## 4. Membership
 
-`ProposeConfChange` implements joint consensus:
+`ProposeConfChange` implements joint consensus (thesis 4.3). The configuration
+is derived from the log: `appendLog` adopts a configuration entry at once,
+`truncateLog` rolls it back, compaction folds it into the base, and a snapshot
+carries the configuration at its index.
 
-- The leader appends a `C_old,new` entry, where `C_old` is the current voter set
-  and `C_new` is the target.
-- Until the final entry is applied, quorum checks require a majority of both
-  `C_old` and `C_new`.
-- Once the joint entry commits, the leader automatically appends the final
-  configuration. Applying it leaves joint mode.
-- Learners receive log entries but never vote and never count toward quorum.
-
-The simulator exposes add/remove learner and voter nemesis actions; the quorum
-math has a dedicated unit test.
+- The leader appends `C_old,new`. From then on every decision (election, commit,
+  read, lease, check-quorum) needs majorities of both sets.
+- Once the joint entry commits, the leader appends `C_new`. Any leader does this
+  for a joint configuration it finds in its log.
+- A leader outside `C_new` does not count itself and steps down when `C_new`
+  commits (4.2.2).
+- A server that `C_new` removes keeps standing for election, without its own
+  vote, until the removal is committed. The simulator found the deadlock that
+  follows otherwise: the removed server had the only complete log.
+- A change is refused while another is uncommitted, during a transfer, before
+  the leader has committed in its term, or with no voters.
+- Learners receive log entries but never count toward any quorum.
+- The core does not check that a new voter has caught up. Adding it as a learner
+  first (4.2.1) is the caller's decision.
 
 ## 5. Snapshots
 
 `CreateSnapshot(index, data)` compacts entries **through** `index` and retains
-the suffix, which may still contain uncommitted entries. (`Log.Restore` is the
-different operation used on a follower when a snapshot supersedes the whole
-log.)
+the suffix, which may still contain uncommitted entries.
 
-InstallSnapshot is chunked. The leader sends a metadata-only message plus a
-chunk at byte offset `o`; the follower acknowledges the number of bytes it has
-contiguously. The leader retransmits from the last acknowledged byte, so packet
-loss and duplication are safe. The follower installs only when the whole image
-is present and the snapshot index is greater than its commit index. On install
-it replaces the log, advances commit and applied to the snapshot index, and
-replays nothing below it.
+InstallSnapshot is chunked and stop-and-wait. Each acknowledgement names the
+snapshot and the number of contiguous bytes held, and the leader resumes exactly
+there, backwards too, because a restarted follower has lost its partial
+transfer. Duplicate acknowledgements start nothing; heartbeat replies drive
+retransmission. A late chunk of an older image is ignored.
+
+If the follower's log already holds the snapshot's last entry, it advances its
+commit index and keeps its log: entries beyond may be acknowledged and counted.
+Otherwise it installs. The conflicting suffix is removed from disk **before** the
+snapshot is recorded; in the other order a crash would leave stale entries above
+the new base.
 
 ## 6. Reads and client sessions
 
@@ -110,18 +128,24 @@ then runs a heartbeat round and answers when a quorum acknowledges the round.
 The caller waits until its applied index reaches the read index before reading
 the state machine.
 
-`ReadLease` is the lease fast path. It checks that a quorum's last
-acknowledgement is younger than `election timeout - clock skew`. The skew must
-be supplied by the caller; a leader cannot measure a follower's clock. With a
-large configured skew the function refuses, which is the safe behaviour. The
-planted `lease-no-clock` bug ignores the skew and is caught by the mutation
-harness.
+A lost round is repaired by the ordinary heartbeats, which carry the newest round
+number; a reply to a later round confirms earlier reads. Only voters count. Open
+reads are dropped when leadership is lost.
+
+`ReadLease` is the lease fast path (6.4.1). Heartbeats carry the leader's clock
+and followers echo it, so the lease runs from the **send** of the oldest
+heartbeat that a quorum has answered, for `election timeout - skew` ticks. It is
+safe because of the voting promise in section 2. `skew` is the most that the
+leader's clock and a follower's can drift apart over one election timeout; the
+caller must supply a true bound.
 
 Exactly-once is implemented in the replicated state machine, not in Raft. A
 command carries `(client, seq)`. The store keeps the last sequence and cached
-result per client. A repeated sequence returns the cached result and does not
-re-execute. Snapshots include the session table, so a restarted node preserves
-the semantics. The simulator also checks the property directly: a repeated
+result per client. A repeat of the latest sequence returns that result and does
+not re-execute; an older one is refused, since its result is gone. Snapshots are
+binary and include the session table. The table is bounded: the session idle
+longest, in applied commands, is expired, at the same index on every replica, and
+later commands of an expired session are refused. The simulator also checks the property directly: a repeated
 `(client, seq)` applied without the `Duplicate` marker is an invariant
 violation.
 
@@ -133,22 +157,29 @@ seeded PRNG, so a seed reproduces a run byte for byte.
 
 Faults:
 
-- crash / restart, rebuilt from the durable hard state, WAL records, snapshot
-  and applied-entry replay;
-- symmetric and one-way partitions (including isolating the current leader or
-  putting it in a minority with one follower);
-- message drop, duplication, reordering (random delay) and disk stalls
-  (fail-stop);
-- clock skew, modelled in lease validity;
-- membership churn through the joint-consensus path.
+- crashes at tick boundaries, between any two effects of a step, in a joint
+  configuration, or during a snapshot transfer; recovery is from hard state,
+  snapshot and log only, and the commit index is learned again;
+- the daemon's WAL on `wal.MemFS`, with storage errors at a chosen operation,
+  half-finished writes, and power loss that reverts unsynced data and directory
+  changes;
+- symmetric, one-way and bridged partitions, leaders isolated alone, in a
+  minority, or with the learners only;
+- drop, duplication, reordering, and copies delivered up to 75 ticks late;
+- per-server clock rates between 75% and 125%;
+- reconfiguration to arbitrary sets, leadership transfer, lossy client replies.
 
-Invariants are checked every tick: election safety (one leader per term),
-monotonic terms, applied ≤ commit, no log holes, committed entries never
-replaced, leader completeness, state-machine safety (same index ⇒ same entry
-across nodes), a leader must have won votes in its term, a leader may only
-advance commit to its own term, exactly-once execution, and no pre-vote-less
-disruption. When faults stop for long enough, alive connected voters must
-converge on the committed prefix.
+Checks, made from outside the code under test: election safety with votes counted
+by the simulator, monotonic terms, leader completeness, log matching, the 5.4.2
+rule, promises durable before they are sent, commits on a durable quorum, equal
+state on every replica at every index, the configuration in use equal to the
+latest on disk, no removed leader, no real election without a pre-vote,
+exactly-once execution, no lease or ReadIndex that misses a commit, and recovery
+that loses nothing promised. After the calm phase the cluster must have a leader, a
+settled configuration, equal replicas and no waiting client.
+
+`Coverage` counts rare states, and the soak fails if one of them is never
+reached.
 
 The linearizability check runs against the recorded client history.
 
@@ -159,44 +190,23 @@ The linearizability check runs against the recorded client history.
 1. Group operations by key. Operations on different keys commute, so checking
    each key independently is equivalent for this specification.
 2. Build the real-time happens-before relation: `a` precedes `b` when
-   `a.response < b.invoke`. Per-client program order is added for pending
-   operations.
+   `a.response < b.invoke`. An operation without a reply precedes nothing.
 3. Search for a total order extending that relation in which each operation's
    observed result matches the sequential key-value semantics (get, put, CAS,
-   delete). A pending operation may be dropped.
+   delete). A pending operation may take effect at any point, or never.
 4. Memoise failures on `(remaining set, current value)`, encoded as a compact
    string. The state of a single key is just "absent" or a string, so the state
    space stays small.
 
 A deliberately naive exponential implementation (`BruteForce`) is used in tests
-to cross-check the memoised version on 3,000 random histories, including invalid
-ones. A 2,000-history generator also checks that histories produced by a real
+to cross-check the memoised version on 20,000 random overlapping histories. A 2,000-history generator also checks that histories produced by a real
 sequential execution are always accepted.
 
 ## 9. Mutation testing and shrinking
 
-`raft.Options` and `sim.Config` can plant twelve bugs. The mutation test runs
-each bug's adversarial schedule until a violation is found. Measured on this
-machine with `mutationHorizon = 120`:
-
-| bug | first seed |
-| --- | ---: |
-| commit-prev-term | 46 |
-| skip-fsync-vote | 2 |
-| forget-reset-votes | 9 |
-| wrong-conflict | 5 |
-| accept-stale-snapshot | 72 |
-| lease-no-clock | 19 |
-| no-prevote | 1 |
-| commit-no-quorum | 1 |
-| double-vote | 30 |
-| truncate-future | 2 |
-| apply-uncommitted | 1 |
-| skip-session-dedupe | 1 |
-
-The unmodified code is run over 5,000 chaos seeds (3 voters, 400 ticks, 5%
-drops, 5% duplicates, crashes and partitions); all pass. A five-voter sweep adds
-another 100 seeds.
+Thirty-eight bugs can be planted, in the core, the state machine, the WAL and the
+driver. Each has to be rejected by the same chaos runs that the correct code
+passes. The README lists the first seed for each.
 
 Shrinking is greedy delta debugging: remove nemesis actions one at a time while
 the failure persists, binary-search the tick count, then reduce the client
@@ -206,19 +216,24 @@ reproduction.
 
 ## 10. WAL and the daemon
 
-The WAL is segmented and checksummed. Each record is
-`len(4) | crc32c(4) | index(8) | data`. Recovery truncates a torn or corrupt
-tail at the last valid record. Writes are group-appended and `Sync` calls
-`fsync`. Hard state is written atomically (temp file, fsync, rename, directory
-fsync). Snapshots are written the same way with their own checksum. On restart
-the log is rebuilt from the snapshot plus contiguous WAL entries; the daemon
-does not invent gaps.
+The WAL is segmented. Each record is
+`len(4) | crc32c(4) | index(8) | synced(8) | data`; the checksum covers all but
+itself. `synced` is the prefix of the segment that was durable when the record
+was written. A bad record at the tail is an interrupted write and is cut off. A
+bad record which a later one names as synced, or one in an earlier segment, means
+that acknowledged entries are damaged, and the server refuses to start.
+
+Truncation removes whole segments newest first, then shortens one file, and
+rewrites nothing. A segment is synced before its successor exists, and directory
+changes are synced. Hard state and snapshots are written to a temporary file,
+synced, renamed, and the directory synced. Any storage error stops the server
+before the next message is sent.
 
 A single TCP port carries framed Raft messages and client requests. Followers
 forward client requests to the leader and relay the reply. The driver goroutine
 owns the Raft object; network goroutines only enqueue messages or requests.
 Metrics are exposed as Prometheus-style text counters. Shutdown stops the
-listener, closes peer connections, drains the driver, syncs and closes the WAL.
+listener, closes peer connections, stops the driver, syncs and closes the WAL.
 
 ## 11. Visual debugger
 
@@ -246,8 +261,7 @@ a data-URI favicon and the traces, so it works from disk and from GitHub Pages.
   stacks. Watch for horizontal overflow at 360–390px.
 - `prefers-reduced-motion` disables transitions and slows playback; autoplay is
   disabled in that mode.
-- If Canvas 2D is unavailable the page shows a clear message and the log table
-  still works.
+- If Canvas 2D is unavailable the page shows a clear message.
 
 ## 12. Limitations
 
@@ -258,8 +272,7 @@ a data-URI favicon and the traces, so it works from disk and from GitHub Pages.
 - `watch` is served from the contacted node's applied state. It is useful for
   observation but is not a linearizable watch stream.
 - Snapshot transfer is stop-and-wait per chunk (reliable, not maximally fast).
-- The simulator models disk failure as fail-stop plus a separate WAL corruption
-  fuzzer. It does not simulate silent bit rot on a live disk.
+- The simulator does not inject silent bit rot; the WAL tests flip bits instead.
 - The daemon has no TLS, authentication or multi-datacenter transport.
 - Metrics are minimal and are not a full operational dashboard.
 - The linearizability checker is per-key, which is sound for independent
